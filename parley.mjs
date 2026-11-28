@@ -2496,6 +2496,15 @@ async function seatHealth(room, seat) {
     };
   }
   const pid = providerIdOf(room, seat);
+  // P2: a Talk room whose Claude seat would widen Plan must not start the CLI
+  // at all — not even `claude auth status` — until the seat is fixed.
+  if (pid === "claude" && room.cfg.mode !== "work") {
+    const conflict = claudeTalkConflict(cfg);
+    if (conflict) {
+      return { ok: false, stage: "config", detail: conflict,
+        how: "Open the room settings and set the Claude seat to room default or plan, or switch the room to Work." };
+    }
+  }
   const hint = AUTH_HINTS[pid];
   if (hint) {
     const envKey = (AUTH_ENV[pid] || []).find((k) => process.env[k]);
@@ -7549,6 +7558,20 @@ const server = http.createServer(async (req, res) => {
         return json(res, 409, {
           error: "The pair cycle is still working. Wait for it to finish or stop it before changing settings that restart an agent session.",
         });
+      }
+      // P2: a Claude process launched in Work keeps its Work permissions until
+      // it exits; nothing can narrow them afterwards. Showing the room as Talk
+      // (read-only) over a process that can still write would be false, so
+      // Work→Talk waits until every Claude seat has finished.
+      if (prevMode === "work" && next.mode !== "work") {
+        const writers = seatIds(room).filter((id) => providerIdOf(room, id) === "claude" && room.busy.has(id));
+        if (writers.length) {
+          const verb = writers.length > 1 ? "are" : "is";
+          return json(res, 409, {
+            error: `${writers.join(" and ")} ${verb} still running with Work permissions. ` +
+              "Wait for it to finish or stop it before switching the room to Talk.",
+          });
+        }
       }
 
       const hadSession = Object.fromEntries(seatIds(room).map((id) =>

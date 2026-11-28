@@ -4644,6 +4644,51 @@ async function main() {
   ok("P2: …and allowed once the seat is set back to room default", flipFixed.status === 200 &&
     (await room("scopelatch")).room.cfg.mode === "talk", JSON.stringify(flipFixed.data));
 
+  // Hardening P2: upstream's latch check, rebuilt under the new rule. The
+  // exchange starts in Talk with a room-default seat, acquires the boundary
+  // when the room moves to Work and the seat gets Full access mid-exchange,
+  // and a Retry of the failed half must keep Plan rather than go full-access.
+  await api("POST", "/api/rooms", { name: "scopelatch2" });
+  await useFakes("scopelatch2");
+  await cfg("scopelatch2", { mode: "talk", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("scopelatch2", "@claude SLEEP:2500 SAY:LATCHBUSY");
+  await waitRoom("scopelatch2", (x) => x.room.busy.includes("claude"), "claude to start");
+  await say("scopelatch2", "@both FAILONCESEAT:claude ARGJSON");
+  await waitRoom("scopelatch2", (x) => x.room.queued > 0, "the held half");
+  await cfg("scopelatch2", { mode: "work", agents: { claude: { permissionMode: "bypassPermissions" } } });
+  await waitRoom("scopelatch2", (x) => x.entries.some((e) =>
+    e.kind === "system" && e.meta && e.meta.agent === "claude" && e.meta.error), "claude's half to fail", 30000);
+  await idle("scopelatch2", 40000);
+  ok("the failed half is retryable", (await room("scopelatch2")).room.canRetry === true);
+  await api("POST", "/api/retry", { room: "scopelatch2" });
+  d = await idle("scopelatch2", 40000);
+  const latchedArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: a boundary acquired mid-exchange survives a Retry under Full access",
+    hasArg(latchedArgv, "--permission-mode", "plan") &&
+    !hasArg(latchedArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(latchedArgv));
+
+  // Hardening P2: a Claude process launched in Work keeps its Work
+  // permissions, so the room cannot switch to Talk while one runs — even when
+  // the same save fixes the seat.
+  await api("POST", "/api/rooms", { name: "liveflip" });
+  await useFakes("liveflip");
+  await cfg("liveflip", { mode: "work", maxHops: 0,
+    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } } });
+  await say("liveflip", "@claude SLEEP:4000 SAY:LIVEWORK");
+  await waitRoom("liveflip", (x) => x.room.busy.includes("claude"), "claude to start in Work");
+  const liveFlip = await cfg("liveflip", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  d = await room("liveflip");
+  ok("P2: Work→Talk is refused with 409 while a Work Claude process runs",
+    liveFlip.status === 409 && /still running with Work permissions/.test(liveFlip.data.error || ""),
+    JSON.stringify(liveFlip.data));
+  ok("P2: …and the refused switch leaves the room in Work with its seat unchanged",
+    d.room.cfg.mode === "work" && d.room.cfg.agents.claude.permissionMode === "bypassPermissions",
+    JSON.stringify(d.room.cfg.agents.claude));
+  await idle("liveflip", 40000);
+  const afterFlip = await cfg("liveflip", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  ok("P2: once that process has finished, the same switch is accepted",
+    afterFlip.status === 200 && (await room("liveflip")).room.cfg.mode === "talk", JSON.stringify(afterFlip.data));
+
   // Hardening P2: in a Talk room every Claude turn runs under Plan — ordinary,
   // resumed, listener and @both — and no seat setting can widen it.
   await api("POST", "/api/rooms", { name: "talkplan" });
@@ -4692,27 +4737,56 @@ async function main() {
   // Rooms written by 1.0.1 recorded the boundary only on the user entry. Retry
   // has to read it from there, or a protected historical @both comes back with
   // full access.
-  const legacyRoom = path.join(ROOT, "legacyscope2");
-  fs.mkdirSync(path.join(legacyRoom, "workspace"), { recursive: true });
-  fs.writeFileSync(path.join(legacyRoom, "room.json"), JSON.stringify({
-    defaultAgent: "claude", mode: "talk", maxHops: 0, pairRounds: 0,
-    projectDir: null, roomNote: null, timeoutMs: 900000,
-    agents: {
-      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false, permissionMode: "bypassPermissions" },
-      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
-    },
-  }, null, 2));
-  fs.writeFileSync(path.join(legacyRoom, "events.jsonl"),
-    JSON.stringify({
-      n: 1, kind: "user", author: "user", target: "both", text: "@both ARGJSON",
-      ts: new Date().toISOString(), meta: { audience: { addressed: ["claude", "codex"], lurking: [] }, discussion: true },
-    }) + "\n");
-  // lastUser as an older build wrote it: no `discussion` field at all.
-  fs.writeFileSync(path.join(legacyRoom, "state.json"), JSON.stringify({
-    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
-    lastAddressed: "both", pair: null,
-    lastUser: { n: 1, text: "@both ARGJSON", target: "both", done: {}, pair: false },
-  }, null, 2));
+  // Hardening P2: a tripwire command records every launch, so a test can show
+  // that Parley started no Claude process at all (not just that none replied).
+  const TRIP_LOG = path.join(ROOT, "tripwire-claude.log");
+  const TRIP = path.join(ROOT, "tripwire-claude.mjs");
+  fs.writeFileSync(TRIP, `import fs from "node:fs";\n` +
+    `fs.appendFileSync(${JSON.stringify(TRIP_LOG)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n` +
+    `process.exit(1);\n`);
+  const tripLaunches = () => {
+    try { return fs.readFileSync(TRIP_LOG, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  };
+  const seedLegacyScopeRoom = (name, mode, claudeCommand) => {
+    const legacyRoom = path.join(ROOT, name);
+    fs.mkdirSync(path.join(legacyRoom, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(legacyRoom, "room.json"), JSON.stringify({
+      defaultAgent: "claude", mode, maxHops: 0, pairRounds: 0,
+      projectDir: null, roomNote: null, timeoutMs: 900000,
+      agents: {
+        claude: { command: claudeCommand, model: null, effort: null, extraArgs: [], lurk: false, permissionMode: "bypassPermissions" },
+        codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+      },
+    }, null, 2));
+    fs.writeFileSync(path.join(legacyRoom, "events.jsonl"),
+      JSON.stringify({
+        n: 1, kind: "user", author: "user", target: "both", text: "@both ARGJSON",
+        ts: new Date().toISOString(), meta: { audience: { addressed: ["claude", "codex"], lurking: [] }, discussion: true },
+      }) + "\n");
+    // lastUser as an older build wrote it: no `discussion` field at all.
+    fs.writeFileSync(path.join(legacyRoom, "state.json"), JSON.stringify({
+      agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
+      lastAddressed: "both", pair: null,
+      lastUser: { n: 1, text: "@both ARGJSON", target: "both", done: {}, pair: false },
+    }, null, 2));
+  };
+  // Upstream's boundary-recovery check, kept in a configuration the new rule
+  // allows: the same legacy entry in a Work room with a Full-access seat.
+  seedLegacyScopeRoom("legacyscope3", "work", FAKE);
+  ok("a legacy protected turn in Work is still offered for retry", (await room("legacyscope3")).room.canRetry === true);
+  await api("POST", "/api/retry", { room: "legacyscope3" });
+  d = await idle("legacyscope3", 40000);
+  const legacyWorkArgv = argvFrom(lastAgent(d, "claude"));
+  ok("retrying it recovers the boundary from the entry rather than going full-access",
+    hasArg(legacyWorkArgv, "--permission-mode", "plan") &&
+    !hasArg(legacyWorkArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(legacyWorkArgv));
+  // The conflicting Talk version, with the tripwire as its Claude command.
+  seedLegacyScopeRoom("legacyscope2", "talk", TRIP);
+  const doctor = await api("GET", "/api/doctor?room=legacyscope2");
+  ok("P2: the health check reports the Talk conflict without starting Claude",
+    doctor.data.seats && doctor.data.seats.claude && doctor.data.seats.claude.ok === false &&
+    doctor.data.seats.claude.stage === "config" && tripLaunches() === 0,
+    JSON.stringify({ claude: doctor.data.seats && doctor.data.seats.claude, launches: tripLaunches() }));
   // Hardening P2: this room.json is a Talk room with a Full-access Claude seat,
   // which an older build could write. It now must not launch Claude at all
   // until the seat is fixed; Codex's half is unaffected.
@@ -4721,6 +4795,7 @@ async function main() {
   await api("POST", "/api/retry", { room: "legacyscope2" });
   d = await idle("legacyscope2", 40000);
   ok("P2: a legacy Talk room with a Full-access seat does not launch Claude",
+    tripLaunches() === 0 &&
     !d.entries.some((e) => e.kind === "agent" && e.author === "claude") &&
     d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
       /not allowed in a Talk room/.test(e.text || "")),
