@@ -4801,6 +4801,152 @@ async function main() {
       /not allowed in a Talk room/.test(e.text || "")),
     JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
 
+  // ---------------------------------------------------------------- Hardening P3
+  // Talk is read-only for Codex: every Talk turn is a fresh read-only exec,
+  // nothing that widens it can be saved or launched, and Talk never resumes.
+  const execArgs = (argv) => { const i = argv.indexOf("exec"); return i < 0 ? [] : argv.slice(i); };
+  const freshReadOnly = (argv) => {
+    const ex = execArgs(argv);
+    return ex.length > 0 && ex[1] !== "resume" && hasArg(argv, "--sandbox", "read-only") &&
+      !argv.includes("resume");
+  };
+  await api("POST", "/api/rooms", { name: "codextalk" });
+  await useFakes("codextalk");
+  for (const [label, codex] of [
+    ["sandbox workspace-write", { sandbox: "workspace-write" }],
+    ["sandbox danger-full-access", { sandbox: "danger-full-access" }],
+    ["Extra CLI --sandbox", { extraArgs: ["--sandbox", "workspace-write"] }],
+    ["Extra CLI -c", { extraArgs: ["-c", "sandbox_mode=\"workspace-write\""] }],
+    ["Extra CLI --config=", { extraArgs: ["--config=sandbox_mode=\"workspace-write\""] }],
+    ["Extra CLI --profile", { extraArgs: ["--profile", "writer"] }],
+    ["Extra CLI --add-dir", { extraArgs: ["--add-dir", ROOT] }],
+    ["Extra CLI --full-auto", { extraArgs: ["--full-auto"] }],
+    ["Extra CLI -a", { extraArgs: ["-a", "never"] }],
+  ]) {
+    const refused = await cfg("codextalk", { mode: "talk", agents: { codex } });
+    ok(`P3: a Talk room refuses Codex ${label}`, refused.status === 400 &&
+      /not allowed in a Talk room/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  const codexTalkCfg = (await room("codextalk")).room.cfg.agents.codex;
+  ok("P3: refused saves leave the Talk room's Codex seat read-only",
+    (codexTalkCfg.sandbox || "read-only") === "read-only" && !(codexTalkCfg.extraArgs || []).length,
+    JSON.stringify(codexTalkCfg));
+  await cfg("codextalk", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const codexFirst = argvFrom(lastAgent(d, "codex"));
+  ok("P3: an ordinary Talk turn runs a fresh read-only Codex exec", freshReadOnly(codexFirst), JSON.stringify(codexFirst));
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const codexSecond = argvFrom(lastAgent(d, "codex"));
+  ok("P3: the next Talk turn does not resume — it is fresh and read-only again",
+    freshReadOnly(codexSecond), JSON.stringify(codexSecond));
+  ok("P3: back-to-back Talk turns raise no new-conversation notice",
+    !d.entries.some((e) => e.meta && e.meta.notice === "codex-talk-fresh"));
+  await say("codextalk", "@both ARGJSON");
+  d = await idle("codextalk");
+  ok("P3: a Talk @both turn runs Codex fresh and read-only", freshReadOnly(argvFrom(lastAgent(d, "codex"))));
+  await cfg("codextalk", { agents: { codex: { lurk: true } } });
+  await say("codextalk", "@claude LURKARGS");
+  d = await idle("codextalk");
+  const codexLurk = [...d.entries].reverse().find((e) => e.author === "codex" && e.meta && e.meta.lurk);
+  ok("P3: a Talk listener turn runs Codex fresh and read-only",
+    !!codexLurk && freshReadOnly(argvFrom(codexLurk)), JSON.stringify(codexLurk && argvFrom(codexLurk)));
+
+  // A session made in Work is not resumed after the room moves to Talk, and
+  // the room says the conversation is new.
+  await api("POST", "/api/rooms", { name: "codexworktalk" });
+  await useFakes("codexworktalk");
+  await cfg("codexworktalk", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  ok("P3: a Work turn still uses a writable sandbox", hasArg(argvFrom(lastAgent(d, "codex")), "--sandbox", "workspace-write"));
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  ok("P3: Work still resumes Codex", execArgs(argvFrom(lastAgent(d, "codex")))[1] === "resume");
+  ok("P3: switching to Talk is accepted once Codex has finished",
+    (await cfg("codexworktalk", { mode: "talk" })).status === 200);
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  const afterSwitch = argvFrom(lastAgent(d, "codex"));
+  ok("P3: the Work session is not resumed in Talk", freshReadOnly(afterSwitch), JSON.stringify(afterSwitch));
+  ok("P3: …and the room is told Codex starts a new conversation",
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-talk-fresh"));
+
+  // A legacy `--last` sentinel in a Talk room is not resumed either.
+  const codexLegacy = path.join(ROOT, "codexlastlegacy");
+  fs.mkdirSync(path.join(codexLegacy, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(codexLegacy, "room.json"), JSON.stringify({
+    defaultAgent: "codex", mode: "talk", maxHops: 0, pairRounds: 0,
+    projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false },
+      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(codexLegacy, "events.jsonl"), "");
+  fs.writeFileSync(path.join(codexLegacy, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: "--last", cursor: 0 } },
+    lastAddressed: "codex", pair: null,
+  }, null, 2));
+  await room("codexlastlegacy");
+  await say("codexlastlegacy", "@codex ARGJSON");
+  d = await idle("codexlastlegacy");
+  const legacyLastArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P3: a legacy --last in Talk is not resumed", freshReadOnly(legacyLastArgv) &&
+    !legacyLastArgv.includes("--last"), JSON.stringify(legacyLastArgv));
+  ok("P3: …and the room is told Codex starts a new conversation",
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-talk-fresh"));
+
+  // A conflicting legacy Talk room never starts Codex: not for the health
+  // check and not for a turn.
+  const CODEX_TRIP_LOG = path.join(ROOT, "tripwire-codex.log");
+  const CODEX_TRIP = path.join(ROOT, "tripwire-codex.mjs");
+  fs.writeFileSync(CODEX_TRIP, `import fs from "node:fs";\n` +
+    `fs.appendFileSync(${JSON.stringify(CODEX_TRIP_LOG)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n` +
+    `process.exit(1);\n`);
+  const codexTripLaunches = () => {
+    try { return fs.readFileSync(CODEX_TRIP_LOG, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  };
+  const codexConflictRoom = path.join(ROOT, "codexconflict");
+  fs.mkdirSync(path.join(codexConflictRoom, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(codexConflictRoom, "room.json"), JSON.stringify({
+    defaultAgent: "codex", mode: "talk", maxHops: 0, pairRounds: 0,
+    projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false },
+      codex: { command: CODEX_TRIP, model: null, effort: null, sandbox: "workspace-write", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(codexConflictRoom, "events.jsonl"), "");
+  fs.writeFileSync(path.join(codexConflictRoom, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
+    lastAddressed: "codex", pair: null,
+  }, null, 2));
+  const codexDoctor = await api("GET", "/api/doctor?room=codexconflict");
+  ok("P3: the health check reports a Codex Talk conflict without starting Codex",
+    codexDoctor.data.seats && codexDoctor.data.seats.codex && codexDoctor.data.seats.codex.ok === false &&
+    codexDoctor.data.seats.codex.stage === "config" && codexTripLaunches() === 0,
+    JSON.stringify({ codex: codexDoctor.data.seats && codexDoctor.data.seats.codex, launches: codexTripLaunches() }));
+  await say("codexconflict", "@codex SAY:SHOULDNOTRUN");
+  d = await idle("codexconflict");
+  ok("P3: a legacy Talk room with a writable Codex seat does not launch Codex",
+    codexTripLaunches() === 0 && !d.entries.some((e) => e.kind === "agent" && e.author === "codex") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not allowed in a Talk room/.test(e.text || "")),
+    JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
+
+  // Work→Talk waits for a running Work Codex process, as it does for Claude.
+  await api("POST", "/api/rooms", { name: "codexliveflip" });
+  await useFakes("codexliveflip");
+  await cfg("codexliveflip", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexliveflip", "@codex SLEEP:4000 SAY:LIVEWORK");
+  await waitRoom("codexliveflip", (x) => x.room.busy.includes("codex"), "codex to start in Work");
+  const codexLive = await cfg("codexliveflip", { mode: "talk" });
+  ok("P3: Work→Talk is refused with 409 while a Work Codex process runs",
+    codexLive.status === 409 && (await room("codexliveflip")).room.cfg.mode === "work", JSON.stringify(codexLive.data));
+  await idle("codexliveflip", 40000);
+  ok("P3: …and accepted once it has finished", (await cfg("codexliveflip", { mode: "talk" })).status === 200);
+
   await api("POST", "/api/rooms", { name: "splitpair" });
   await useFakes("splitpair");
   await say("splitpair", "@codex SLEEP:2500 SAY:PAIRBUSY");

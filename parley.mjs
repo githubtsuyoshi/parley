@@ -670,6 +670,41 @@ function claudeTalkConflict(cfg) {
   return null;
 }
 
+// Hardening (P3): a Talk room is read-only for Codex too. Every Talk turn is a
+// fresh `codex exec --sandbox read-only`, and Talk never resumes a Codex
+// session: `exec resume` takes no --sandbox, and whether a resumed session
+// keeps a read-only sandbox has not been verified against the real CLI. Seat
+// settings that would widen the sandbox, change approvals, switch profile or
+// config, or add writable roots are conflicts — refused on save, at launch and
+// by the health check, exactly like Claude's (P2).
+const CODEX_TALK_BLOCKED_FLAGS = [
+  "--sandbox", "-s", "--config", "-c", "--profile", "-p", "--full-auto",
+  "--ask-for-approval", "-a", "--add-dir", "--cd", "-C", "--yolo",
+];
+function codexTalkConflict(cfg) {
+  const sandbox = (cfg && cfg.sandbox) || "read-only";
+  if (sandbox !== "read-only") {
+    return `sandbox "${sandbox}" is not allowed in a Talk room — Talk is read-only. ` +
+      "Set the Codex seat's sandbox to read-only, or switch the room to Work";
+  }
+  for (const raw of ((cfg && cfg.extraArgs) || []).map((v) => String(v))) {
+    const name = raw.startsWith("--") ? raw.split("=", 1)[0] : raw.slice(0, 2);
+    if (CODEX_TALK_BLOCKED_FLAGS.includes(name) && (raw.startsWith("--") || raw.length >= 2)) {
+      return `${name} in Extra CLI args is not allowed in a Talk room — it can change Codex's sandbox, approvals or configuration`;
+    }
+  }
+  return null;
+}
+
+// One question for every place that must not start a CLI under a conflict.
+function talkConflict(room, seat, cfg) {
+  if (room.cfg.mode === "work") return null;
+  const pid = providerIdOf(room, seat);
+  if (pid === "claude") return claudeTalkConflict(cfg);
+  if (pid === "codex") return codexTalkConflict(cfg);
+  return null;
+}
+
 // Scheduling policy for full-access listeners. This predicate no longer
 // discards sessions: effective permission transitions are handled before
 // prompt composition, and consecutive protected turns resume Plan.
@@ -1081,6 +1116,17 @@ function retireOutdatedSession(room, agent, turnScope = {}) {
   if (seat.sessionRef && (permissionChanged || briefingVersionOf(room, agent) < PROMPT_RETIRE_BELOW)) {
     room.state.agents[agent].sessionRef = null;
     saveState(room);
+  }
+  // P3: Talk does not resume Codex. A session left from Work, or a legacy
+  // `--last`, is dropped here, and the room is told the conversation is new.
+  if (seat.sessionRef && room.cfg.mode !== "work" && providerIdOf(room, agent) === "codex") {
+    room.state.agents[agent].sessionRef = null;
+    saveState(room);
+    appendEntry(room, {
+      kind: "system", author: "system",
+      text: `ℹ ${agent} starts a new conversation: Talk rooms do not resume Codex sessions, so it re-reads the room instead.`,
+      meta: { agent, notice: "codex-talk-fresh" },
+    });
   }
 }
 
@@ -1494,13 +1540,21 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 /** Codex CLI: exec mode + JSONL events; final text via --output-last-message. */
 async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onActivity, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
-  const sess = room.state.agents[seat].sessionRef;
+  const talkRoom = room.cfg.mode !== "work";
+  if (talkRoom) {
+    const conflict = codexTalkConflict(cfg);
+    if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
+  }
+  // P3: Talk never resumes. retireOutdatedSession has already dropped any saved
+  // session for a Talk turn; this keeps that true even if a caller skipped it.
+  const sess = talkRoom ? null : room.state.agents[seat].sessionRef;
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
   const tmp = path.join(os.tmpdir(), `parley-codex-${crypto.randomUUID()}.txt`);
 
   // Work rooms upgrade the default read-only sandbox; explicit settings win.
-  const sandbox = room.cfg.mode === "work" && (cfg.sandbox || "read-only") === "read-only"
-    ? "workspace-write" : (cfg.sandbox || "read-only");
+  // Talk is always read-only (P3).
+  const sandbox = talkRoom ? "read-only"
+    : (cfg.sandbox || "read-only") === "read-only" ? "workspace-write" : (cfg.sandbox || "read-only");
 
   // --add-dir is a global Codex option. Global placement works for both fresh
   // `exec` and `exec resume`; resume rejects it after the subcommand. The root
@@ -1573,6 +1627,8 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   }
   const text = fileText ?? lastMsg ?? (acc || null);
   if (!text && !allowEmpty) throw new AdapterError("codex returned an empty reply");
+  // P3: a Talk session is never kept, so the next Talk turn starts fresh too.
+  if (talkRoom) return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
   return { text: text || "", emptyReply: !text, sessionRef: threadRef || "--last", sentinelThread: !threadRef || threadRef === "--last", usage };
 }
 
@@ -2498,12 +2554,11 @@ async function seatHealth(room, seat) {
   const pid = providerIdOf(room, seat);
   // P2: a Talk room whose Claude seat would widen Plan must not start the CLI
   // at all — not even `claude auth status` — until the seat is fixed.
-  if (pid === "claude" && room.cfg.mode !== "work") {
-    const conflict = claudeTalkConflict(cfg);
-    if (conflict) {
-      return { ok: false, stage: "config", detail: conflict,
-        how: "Open the room settings and set the Claude seat to room default or plan, or switch the room to Work." };
-    }
+  // P3: the same holds for Codex.
+  const conflict = talkConflict(room, seat, cfg);
+  if (conflict) {
+    return { ok: false, stage: "config", detail: conflict,
+      how: `Open the room settings and make the ${PROVIDERS[pid].label} seat read-only, or switch the room to Work.` };
   }
   const hint = AUTH_HINTS[pid];
   if (hint) {
@@ -7489,8 +7544,9 @@ const server = http.createServer(async (req, res) => {
         }
         // P2: refuse a Talk room whose Claude seat would widen Plan. This also
         // covers switching a Work room with such a seat back to Talk.
-        if (pid === "claude" && next.mode !== "work") {
-          const conflict = claudeTalkConflict(agentCfg);
+        if (next.mode !== "work") {
+          const conflict = pid === "claude" ? claudeTalkConflict(agentCfg)
+            : pid === "codex" ? codexTalkConflict(agentCfg) : null; // P2 / P3
           if (conflict) return json(res, 400, { error: `${id}: ${conflict}` });
         }
       }
@@ -7564,7 +7620,10 @@ const server = http.createServer(async (req, res) => {
       // (read-only) over a process that can still write would be false, so
       // Work→Talk waits until every Claude seat has finished.
       if (prevMode === "work" && next.mode !== "work") {
-        const writers = seatIds(room).filter((id) => providerIdOf(room, id) === "claude" && room.busy.has(id));
+        // P3: a Codex process launched in Work runs with a writable sandbox, so
+        // it blocks the switch the same way.
+        const writers = seatIds(room).filter((id) =>
+          ["claude", "codex"].includes(providerIdOf(room, id)) && room.busy.has(id));
         if (writers.length) {
           const verb = writers.length > 1 ? "are" : "is";
           return json(res, 409, {
