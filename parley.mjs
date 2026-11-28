@@ -652,6 +652,24 @@ function effectiveClaudePermissionMode(cfg, roomMode) {
   return configured === "auto" ? (roomMode === "work" ? "acceptEdits" : "default") : configured;
 }
 
+// Hardening (P2): a Talk room is read-only for Claude. Every Talk turn runs
+// under --permission-mode plan, so any seat setting that would widen that is a
+// conflict. The config API refuses to save one, and claudeSend refuses to
+// launch with one — a room.json written by an older build, or edited by hand,
+// may still carry it. The seat stays stopped until the setting is fixed or the
+// room is switched to Work.
+function claudeTalkConflict(cfg) {
+  const pm = cfg && cfg.permissionMode;
+  if (pm === "acceptEdits" || pm === "bypassPermissions") {
+    return `permission mode "${pm}" is not allowed in a Talk room — Talk is read-only. ` +
+      "Set the Claude seat to room default or plan, or switch the room to Work";
+  }
+  if (cliArgValue((cfg && cfg.extraArgs) || [], "--permission-mode") !== null) {
+    return "--permission-mode in Extra CLI args is not allowed in a Talk room — Talk is read-only";
+  }
+  return null;
+}
+
 // Scheduling policy for full-access listeners. This predicate no longer
 // discards sessions: effective permission transitions are handled before
 // prompt composition, and consecutive protected turns resume Plan.
@@ -1347,7 +1365,16 @@ function codexItemLabel(item) {
 /** Claude Code CLI: print mode + stream-json for live partial text. */
 async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
-  const protectedTurn = !!(discussion || readOnly);
+  const talkRoom = room.cfg.mode !== "work";
+  if (talkRoom) {
+    const conflict = claudeTalkConflict(cfg);
+    if (conflict) throw new AdapterError(`Claude seat "${seat}" was not started: ${conflict}`);
+  }
+  // Every Talk turn — ordinary, resumed or listener — is protected, so it runs
+  // under Plan. For a seat without Full access (the only kind Talk allows),
+  // Plan is a flag on the same native session, so the session scope and
+  // resume behaviour are unchanged.
+  const protectedTurn = talkRoom || !!(discussion || readOnly);
   const permissionConfigScope = effectiveClaudePermissionMode(cfg, room.cfg.mode);
   const sessionScope = claudeSessionScope(room, seat, protectedTurn);
   const sess = room.state.agents[seat].sessionRef;
@@ -7450,6 +7477,12 @@ const server = http.createServer(async (req, res) => {
           const value = agentCfg[field] ?? rule.fallback;
           if (!rule.values().has(value)) return json(res, 400, { error: rule.error(value) });
           agentCfg[field] = value;
+        }
+        // P2: refuse a Talk room whose Claude seat would widen Plan. This also
+        // covers switching a Work room with such a seat back to Talk.
+        if (pid === "claude" && next.mode !== "work") {
+          const conflict = claudeTalkConflict(agentCfg);
+          if (conflict) return json(res, 400, { error: `${id}: ${conflict}` });
         }
       }
       const nextScopes = Object.fromEntries(scopeSeats

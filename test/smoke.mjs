@@ -4616,32 +4616,78 @@ async function main() {
   ok("…and the guard releases once the exchange is done", renameFree.status === 200,
     JSON.stringify(renameFree.data));
 
-  // Once an exchange has the boundary it keeps it. Flipping the room back to
-  // Talk must not let a Retry of that same message come back full-access.
+  // Hardening P2: Talk is read-only for Claude. Upstream used this room to show
+  // that a Full-access seat in Talk keeps a latched Plan boundary across a
+  // Work→Talk flip. A Full-access seat can no longer exist in a Talk room, so
+  // the test now checks that such a configuration is refused, both directly
+  // and by flipping a Work room with a Full-access seat back to Talk.
   await api("POST", "/api/rooms", { name: "scopelatch" });
   await useFakes("scopelatch");
-  await cfg("scopelatch", {
+  const talkFull = await cfg("scopelatch", {
     mode: "talk", maxHops: 0,
     agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
   });
-  await say("scopelatch", "@claude SLEEP:2500 SAY:LATCHBUSY");
-  await waitRoom("scopelatch", (x) => x.room.busy.includes("claude"), "claude to start");
-  // claude's half is held, and fails once when it runs — so it is the seat
-  // Retry targets, and its retry succeeds and reports the flags it ran with.
-  await say("scopelatch", "@both FAILONCESEAT:claude ARGJSON");
-  await waitRoom("scopelatch", (x) => x.room.queued > 0, "the held half");
-  await cfg("scopelatch", { mode: "work" });              // exchange acquires the boundary
-  await waitRoom("scopelatch", (x) => x.entries.some((e) =>
-    e.kind === "system" && e.meta && e.meta.agent === "claude" && e.meta.error), "claude's half to fail", 30000);
-  await idle("scopelatch", 40000);
-  await cfg("scopelatch", { mode: "talk" });              // …and must not lose it
-  ok("the failed half is retryable", (await room("scopelatch")).room.canRetry === true);
-  await api("POST", "/api/retry", { room: "scopelatch" });
-  d = await idle("scopelatch", 40000);
-  const latchedArgv = argvFrom(lastAgent(d, "claude"));
-  ok("a boundary acquired mid-exchange is latched against a later Work→Talk flip",
-    hasArg(latchedArgv, "--permission-mode", "plan") &&
-    !hasArg(latchedArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(latchedArgv));
+  ok("P2: a Talk room refuses a Full-access Claude seat", talkFull.status === 400 &&
+    /not allowed in a Talk room/.test(talkFull.data.error || ""), JSON.stringify(talkFull.data));
+  ok("P2: …and the refused save leaves the room untouched",
+    (await room("scopelatch")).room.cfg.agents.claude.permissionMode !== "bypassPermissions");
+  const workFull = await cfg("scopelatch", {
+    mode: "work", maxHops: 0,
+    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
+  });
+  ok("P2: the same seat is accepted in a Work room", workFull.status === 200, JSON.stringify(workFull.data));
+  const flipBack = await cfg("scopelatch", { mode: "talk" });
+  d = await room("scopelatch");
+  ok("P2: flipping that Work room back to Talk is refused until the seat is fixed",
+    flipBack.status === 400 && d.room.cfg.mode === "work", JSON.stringify(flipBack.data));
+  const flipFixed = await cfg("scopelatch", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  ok("P2: …and allowed once the seat is set back to room default", flipFixed.status === 200 &&
+    (await room("scopelatch")).room.cfg.mode === "talk", JSON.stringify(flipFixed.data));
+
+  // Hardening P2: in a Talk room every Claude turn runs under Plan — ordinary,
+  // resumed, listener and @both — and no seat setting can widen it.
+  await api("POST", "/api/rooms", { name: "talkplan" });
+  await useFakes("talkplan");
+  for (const [label, claude] of [
+    ["acceptEdits", { permissionMode: "acceptEdits" }],
+    ["an Extra CLI --permission-mode acceptEdits", { extraArgs: ["--permission-mode", "acceptEdits"] }],
+    ["an Extra CLI --permission-mode=plan", { extraArgs: ["--permission-mode=plan"] }],
+  ]) {
+    const refused = await cfg("talkplan", { mode: "talk", agents: { claude } });
+    ok(`P2: a Talk room refuses ${label}`, refused.status === 400 &&
+      /not allowed in a Talk room/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  const talkCfg = (await room("talkplan")).room.cfg;
+  ok("P2: refused saves leave the Talk room's Claude seat at its default",
+    talkCfg.mode === "talk" && (talkCfg.agents.claude.permissionMode || "auto") === "auto" &&
+    !(talkCfg.agents.claude.extraArgs || []).length, JSON.stringify(talkCfg.agents.claude));
+  ok("P2: an explicit plan seat is still allowed in Talk",
+    (await cfg("talkplan", { mode: "talk", agents: { claude: { permissionMode: "plan" } } })).status === 200);
+  await cfg("talkplan", { mode: "talk", hopBudget: 0, agents: { claude: { permissionMode: "auto", lurk: false }, codex: { lurk: false } } });
+  await say("talkplan", "@claude ARGJSON");
+  d = await idle("talkplan");
+  const talkFirstArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: an ordinary Talk turn runs Claude under Plan",
+    hasArg(talkFirstArgv, "--permission-mode", "plan") && !talkFirstArgv.includes("--resume"),
+    JSON.stringify(talkFirstArgv));
+  await say("talkplan", "@claude ARGJSON");
+  d = await idle("talkplan");
+  const talkResumeArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: a resumed Talk turn keeps the session and still runs under Plan",
+    hasArg(talkResumeArgv, "--permission-mode", "plan") && talkResumeArgv.includes("--resume"),
+    JSON.stringify(talkResumeArgv));
+  await say("talkplan", "@both ARGJSON");
+  d = await idle("talkplan");
+  const talkBothArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: a Talk @both turn runs Claude under Plan",
+    hasArg(talkBothArgv, "--permission-mode", "plan"), JSON.stringify(talkBothArgv));
+  await cfg("talkplan", { agents: { claude: { lurk: true } } });
+  await say("talkplan", "@codex LURKARGS");
+  d = await idle("talkplan");
+  const talkLurk = [...d.entries].reverse().find((e) => e.author === "claude" && e.meta && e.meta.lurk);
+  const talkLurkArgv = talkLurk ? argvFrom(talkLurk) : [];
+  ok("P2: a Talk listener turn runs Claude under Plan",
+    !!talkLurk && hasArg(talkLurkArgv, "--permission-mode", "plan"), JSON.stringify(talkLurkArgv));
 
   // Rooms written by 1.0.1 recorded the boundary only on the user entry. Retry
   // has to read it from there, or a protected historical @both comes back with
@@ -4667,14 +4713,18 @@ async function main() {
     lastAddressed: "both", pair: null,
     lastUser: { n: 1, text: "@both ARGJSON", target: "both", done: {}, pair: false },
   }, null, 2));
+  // Hardening P2: this room.json is a Talk room with a Full-access Claude seat,
+  // which an older build could write. It now must not launch Claude at all
+  // until the seat is fixed; Codex's half is unaffected.
   const legacy = await room("legacyscope2");
   ok("a legacy protected turn is still offered for retry", legacy.room.canRetry === true);
   await api("POST", "/api/retry", { room: "legacyscope2" });
   d = await idle("legacyscope2", 40000);
-  const legacyArgv = argvFrom(lastAgent(d, "claude"));
-  ok("retrying it recovers the boundary from the entry rather than going full-access",
-    hasArg(legacyArgv, "--permission-mode", "plan") &&
-    !hasArg(legacyArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(legacyArgv));
+  ok("P2: a legacy Talk room with a Full-access seat does not launch Claude",
+    !d.entries.some((e) => e.kind === "agent" && e.author === "claude") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+      /not allowed in a Talk room/.test(e.text || "")),
+    JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
 
   await api("POST", "/api/rooms", { name: "splitpair" });
   await useFakes("splitpair");
@@ -6161,9 +6211,11 @@ async function main() {
   // Talk at acceptance, so the entry carries no durable `meta.discussion` and
   // the boundary has to be *acquired* after the flip to Work — the one case
   // where narrowing lastUser.target could lose it.
+  // Hardening P2: Talk no longer accepts a Full-access seat, so the seat is
+  // given Full access together with the flip to Work below.
   await cfg("sleepdeliverboth", {
     mode: "talk", maxHops: 0,
-    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
+    agents: { claude: { lurk: false }, codex: { lurk: false } },
   });
   await api("POST", "/api/seat/sleep", { room: "sleepdeliverboth", agent: "claude" });
   await say("sleepdeliverboth", "@both FAILONCESEAT:claude ARGJSON");
@@ -6175,7 +6227,7 @@ async function main() {
   ok("the held @both carried no boundary when it was accepted in a talk room",
     !(d.entries.find((e) => e.kind === "user").meta || {}).discussion,
     JSON.stringify(d.entries.find((e) => e.kind === "user").meta));
-  await cfg("sleepdeliverboth", { mode: "work" }); // …and now it must acquire one
+  await cfg("sleepdeliverboth", { mode: "work", agents: { claude: { permissionMode: "bypassPermissions" } } }); // …and now it must acquire one
   const bothDeliverMark = (await room("sleepdeliverboth")).entries.length;
   await api("POST", "/api/seat/sleep",
     { room: "sleepdeliverboth", agent: "claude", asleep: false, deliver: true });

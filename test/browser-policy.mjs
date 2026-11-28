@@ -56,10 +56,12 @@ test("current-policy menu uses routing, real safety limits and a sticky override
   await server.configure("policy-ui", { agents: { claude: { lurk: true } } });
   await expect(zero).toContainText("up to 4 turns");
   await expect(one).toContainText("up to 6 turns");
-  await server.configure("policy-ui", { agents: { claude: { lurk: true, permissionMode: "bypassPermissions" } } });
+  // Hardening P2: Talk refuses a Full-access Claude seat, so this step runs the
+  // room in Work and the next step returns it to Talk.
+  await server.configure("policy-ui", { mode: "work", agents: { claude: { lurk: true, permissionMode: "bypassPermissions" } } });
   await expect(zero).toContainText("up to 1 turn");
   expect((await server.room("policy-ui")).room.agents.claude.liveLurkEligible).toBe(false);
-  await server.configure("policy-ui", { agents: { claude: { lurk: true, permissionMode: "auto" } } });
+  await server.configure("policy-ui", { mode: "talk", agents: { claude: { lurk: true, permissionMode: "auto" } } });
   await expect(zero).toContainText("up to 4 turns");
   await one.click();
   await expect(app.locator("#hopBtnLabel")).toContainText("1 · override");
