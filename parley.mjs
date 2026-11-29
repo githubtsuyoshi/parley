@@ -2740,9 +2740,22 @@ async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, sea
 // Everything a turn's argv and environment are built from: the room's
 // billing, mode and folder, the seat's whole configuration (permission mode,
 // sandbox, model, args, command ...) and the seat's settings generation.
+// For a subscription-guarded seat it also covers every settings layer the
+// check read (P1 review r3): a file added, removed or edited while the
+// sign-in check runs changes the fingerprint, and the turn is not launched.
+function settingsLayersFingerprint(room, seat) {
+  if (!billingGuarded(room, seat)) return null;
+  const cwd = workDir(room);
+  const files = providerIdOf(room, seat) === "claude" ? claudeSettingsLayers(cwd) : codexConfigLayers(cwd);
+  const h = crypto.createHash("sha256");
+  for (const { label, text } of files) {
+    h.update(label + "\0" + (text === null ? "absent" : typeof text === "string" ? "text\0" + text : "unreadable") + "\0");
+  }
+  return h.digest("hex");
+}
 function launchSnapshot(room, seat) {
   return JSON.stringify({ billing: billingModeOf(room.cfg), mode: room.cfg.mode, cwd: workDir(room),
-    seat: room.cfg.agents[seat], epoch: seatEpoch(room, seat) });
+    seat: room.cfg.agents[seat], epoch: seatEpoch(room, seat), layers: settingsLayersFingerprint(room, seat) });
 }
 // Checks the sign-in and returns { env, snapshot } for the launch. Call
 // assertLaunchUnchanged(room, seat, launch) right before spawning.
@@ -2760,7 +2773,7 @@ async function requireSubscription(room, seat, spec) {
 }
 function assertLaunchUnchanged(room, seat, launch) {
   if (launchSnapshot(room, seat) !== launch.snapshot) {
-    throw new AdapterError(`${seat} was not started: the room's billing or this seat's launch settings changed ` +
+    throw new AdapterError(`${seat} was not started: the room's billing, this seat's launch settings or a CLI settings file changed ` +
       "while its sign-in was being checked, so nothing was launched. Send the message again.");
   }
 }

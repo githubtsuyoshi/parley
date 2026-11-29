@@ -5,6 +5,7 @@ import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
 import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict, isBillingVar,
   claudeSettingsVerdict, codexBillingConfigVerdict } from "../lib/billing.mjs";
+import { tomlKeyPaths, TomlSyntaxError } from "../lib/toml-keys.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
@@ -285,11 +286,51 @@ test("P1: Claude settings layers that can change sign-in stop the seat", () => {
   assert.equal(claudeSettingsVerdict([{ label: "user", text: null }]).ok, true);
   assert.equal(claudeSettingsVerdict([{ label: "user", text: '{"permissions":{"allow":["Read"]},"env":{"FOO":"1"}}' }]).ok, true);
   for (const text of ['{"apiKeyHelper":"x"}', '{"awsAuthRefresh":"x"}', '{"forceLoginMethod":"console"}',
-    '{"env":{"ANTHROPIC_API_KEY":"MARK"}}', '{"env":{"openai_base_url":"MARK"}}', "{ not json", undefined]) {
+    '{"env":{"ANTHROPIC_API_KEY":"MARK"}}', '{"env":{"openai_base_url":"MARK"}}', "{ not json", undefined,
+    "null", "[]", '["MARK"]', '"MARK"', "42", "true"]) {
     const v = claudeSettingsVerdict([{ label: "project", text }]);
     assert.equal(v.ok, false, String(text));
     assert.ok(!/MARK|apiKey.*x/.test(v.reason.replace("apiKeyHelper", "")), v.reason);
   }
+});
+
+test("P1 r3: an unknown Claude sign-in method is reported in fixed words", () => {
+  const v = claudeAuthVerdict(0, JSON.stringify({ loggedIn: true, authMethod: "MARK-method" }));
+  assert.equal(v.ok, false);
+  assert.ok(!/MARK/.test(v.reason), v.reason);
+});
+
+test("P1 r3: tomlKeyPaths reads the keys a Codex config sets", () => {
+  const text = [
+    "# comment model_provider = 'x'", 'model = "gpt-5"  # trailing',
+    "[windows]", 'sandbox = "elevated"',
+    '[projects."C:\\\\Users\\\\me\\\\work"]', 'trust_level = "trusted"',
+    "[mcp_servers.docs]", 'command = "npx"', "args = [", '  "-y",  # comment', "  'pkg',", "]",
+    'env = { TOKEN_NAME = "x", nested = { deep = 1 } }',
+    'note = """multi', 'line profile"""', "n = 1_000", "when = 2026-11-29T10:00:00Z", "a.b.c = true",
+  ].join("\n");
+  const got = tomlKeyPaths(text).map((p) => p.join("/"));
+  for (const want of ["model", "windows/sandbox", "projects/C:\\Users\\me\\work/trust_level", "mcp_servers/docs/args",
+    "mcp_servers/docs/env/TOKEN_NAME", "mcp_servers/docs/env/nested/deep", "mcp_servers/docs/note", "mcp_servers/docs/a/b/c"]) {
+    assert.ok(got.includes(want), `${want} in ${JSON.stringify(got)}`);
+  }
+  assert.ok(!got.some((p) => /model_provider|profile/.test(p)), JSON.stringify(got));
+  for (const bad of ["model = ", 'model = "x', "[x", "= 1", "a = b", "a = 1 2", "a = [1, 2", "a = {b = 1", 'a = """x']) {
+    assert.throws(() => tomlKeyPaths(bad), TomlSyntaxError, JSON.stringify(bad));
+  }
+});
+
+test("P1 r3: the Codex verdict goes by keys, not words, and refuses what it cannot parse", () => {
+  const verdict = (text) => codexBillingConfigVerdict([{ label: "project", text }]);
+  assert.equal(verdict('[notes]\ntext = "profile, base_url and model_provider are words here"\n').ok, true);
+  assert.equal(verdict('model = "gpt-5"\n[sandbox_workspace_write]\nnetwork_access = false\n').ok, true);
+  for (const text of ['tools = { model_provider = "MARK" }', '[a]\nb.profile = "MARK"', '"model_provider" = "MARK"',
+    "[[profiles.MARK]]", 'x = { http_headers = { A = "MARK" } }', 'model = "MARK', "model = MARK"]) {
+    const v = verdict(text);
+    assert.equal(v.ok, false, text);
+    assert.ok(!/MARK/.test(v.reason), v.reason);
+  }
+  assert.match(verdict('model = "x').reason, /could not be parsed/);
 });
 
 test("P1: Codex config layers with a provider, profile or sign-in option stop the seat", () => {

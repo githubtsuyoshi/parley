@@ -5095,7 +5095,7 @@ async function main() {
     return { file, runs: () => (fs.existsSync(runs) ? fs.readFileSync(runs, "utf8").split("\n").filter(Boolean).length : 0) };
   };
   for (const [label, seatName, env, needle] of [
-    ["Claude signed in with an API key", "claude", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`, /not a claude\.ai subscription/],
+    ["Claude signed in with an API key", "claude", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`, /not with a claude\.ai subscription/],
     ["Claude sign-in check failing", "claude", `process.env.FAKE_AUTH_FAIL = "1";\n`, /sign-in|auth status/],
     ["Codex signed in with an API key", "codex", `process.env.FAKE_CODEX_LOGIN = "Logged in using an API key";\n`, /not signed in with a ChatGPT subscription/],
     ["Codex sign-in check failing", "codex", `process.env.FAKE_AUTH_FAIL = "1";\n`, /login status|ChatGPT subscription/],
@@ -5179,7 +5179,7 @@ async function main() {
   d = await idle("billingswitch");
   ok("P1: after a login switches to an API key, the next turn is refused (no cached success)",
     switchWrap.runs() === 1 && !d.entries.some((e) => e.author === "claude" && e.text === "SECONDSHOULDNOTRUN") &&
-    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not a claude\.ai subscription/.test(e.text || "")),
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not with a claude\.ai subscription/.test(e.text || "")),
     JSON.stringify({ runs: switchWrap.runs() }));
 
   // ③ Billing changes while the check is still running: nothing launches.
@@ -5261,8 +5261,15 @@ async function main() {
     ["a project .claude/settings.local.json that sets an API key", "claude", [".claude", "settings.local.json"], '{ "env": { "ANTHROPIC_API_KEY": "PARLEY-KEY-MARK" } }'],
     ["a project .claude/settings.json that is not valid JSON", "claude", [".claude", "settings.json"], "{ not json"],
     ["a project .codex/config.toml with a model provider", "codex", [".codex", "config.toml"], 'model_provider = "parley-mark-provider"\n'],
+    // review r3: keys are parsed, so a provider set in a table or inline
+    // table is found, a file Parley cannot parse is refused, and a JSON
+    // settings file that is not an object is refused.
+    ["a project .codex/config.toml setting the provider inside a table", "codex", [".codex", "config.toml"], '[profiles.parleymark]\nmodel = "x"\n'],
+    ["a project .codex/config.toml with an inline-table provider", "codex", [".codex", "config.toml"], 'tools = { model_provider = "parley-mark" }\n'],
+    ["a project .codex/config.toml that cannot be parsed", "codex", [".codex", "config.toml"], 'model = "parley-mark\n'],
+    ["a project .claude/settings.json that is a JSON array", "claude", [".claude", "settings.json"], '["PARLEY-MARK"]'],
   ]) {
-    const name = `billinglayer${seatName}${label.length}`;
+    const name = `billinglayer${seatName}${label.length}${label.split(" ").length}`;
     const { w, ws } = await layerRoom(name, seatName);
     fs.mkdirSync(path.join(ws, rel[0]), { recursive: true });
     fs.writeFileSync(path.join(ws, ...rel), text);
@@ -5294,6 +5301,47 @@ async function main() {
     fs.writeFileSync(TEST_CODEX_CONFIG, 'profile = "parley-mark"\n');
     await expectRefused("a user Codex config selecting a profile", name, "codex", w);
     fs.rmSync(TEST_CODEX_CONFIG, { force: true });
+  }
+  {
+    // review r3: a word in a VALUE is not a setting — no false refusal.
+    const name = "billinglayervalueword";
+    const { w, ws } = await layerRoom(name, "codex");
+    fs.mkdirSync(path.join(ws, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".codex", "config.toml"), 'model = "gpt-5"\n[notes]\ntext = "my profile uses base_url and model_provider"\n');
+    await say(name, "@codex SAY:VALUEWORDOK");
+    d = await idle(name);
+    ok("P1: a Codex config that only mentions provider words inside a value still runs",
+      w.runs() === 1 && lastAgent(d, "codex").text === "VALUEWORDOK",
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+  // ⑦ (review r3) A settings file added, removed or edited while the sign-in
+  // check runs: the launch is re-checked right before spawning, nothing runs.
+  for (const [label, seatName, rel, before, after] of [
+    ["adding a Claude settings.json with apiKeyHelper", "claude", [".claude", "settings.json"], null, '{ "apiKeyHelper": "/bin/echo PARLEY-MARK" }'],
+    ["removing a Claude settings.local.json", "claude", [".claude", "settings.local.json"], '{ "permissions": {} }', null],
+    ["editing a Codex config.toml to set a provider", "codex", [".codex", "config.toml"], 'model = "gpt-5"\n', 'model_provider = "parley-mark"\n'],
+  ]) {
+    const w = writeAuthWrapper(`billing-layerrace-${seatName}-${label.length}`, `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+    const name = `billinglayerrace${seatName}${label.length}`;
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file } } });
+    const ws = (await room(name)).room.workspace;
+    const file = path.join(ws, ...rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (before !== null) fs.writeFileSync(file, before);
+    await say(name, `@${seatName} SAY:LAYERRACESHOULDNOTRUN`);
+    await waitRoom(name, (x) => x.room.busy.includes(seatName), `${seatName}'s sign-in check to start`);
+    await new Promise((r) => setTimeout(r, 400));
+    if (after === null) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, after);
+    d = await idle(name, 30000);
+    ok(`P1: ${label} during the sign-in check launches no model call`,
+      w.runs() === 0 && !d.entries.some((e) => e.author === seatName && e.text === "LAYERRACESHOULDNOTRUN") &&
+      d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /a CLI settings file changed\s+while its sign-in was being checked/.test(e.text || "")),
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    ok(`P1: ${label} — no setting value reaches the transcript`,
+      !/MARK/.test(fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8")));
   }
   {
     const pinned = fs.existsSync(AUTH_LOG + ".argv") ? fs.readFileSync(AUTH_LOG + ".argv", "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
