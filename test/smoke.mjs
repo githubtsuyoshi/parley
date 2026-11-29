@@ -205,7 +205,10 @@ const argValue = (argv, flag) => {
 
 const server = spawn(process.execPath, [SERVER, "--no-open", "--port", "0", "--root", ROOT], {
   // low ceilings keep the runaway-guard and abandoned-cycle tests quick
-  env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500" },
+  // Hardening P3: the fake CLI's version counts as verified for Talk resume,
+  // so the suite exercises resumed read-only Talk turns.
+  env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500",
+    PARLEY_CODEX_TALK_RESUME_VERIFIED: `0.0.0-fake@${process.platform}` },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -4802,14 +4805,27 @@ async function main() {
     JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
 
   // ---------------------------------------------------------------- Hardening P3
-  // Talk is read-only for Codex: every Talk turn is a fresh read-only exec,
-  // nothing that widens it can be saved or launched, and Talk never resumes.
+  // Talk is read-only for Codex. A fresh Talk turn is a read-only exec with
+  // approvals pinned to never; a resumed Talk turn (only of a session made in
+  // Talk, only on a verified CLI version) pins the read-only sandbox and the
+  // approval policy as global options. Nothing that widens it can be saved.
   const execArgs = (argv) => { const i = argv.indexOf("exec"); return i < 0 ? [] : argv.slice(i); };
+  const globalArgs = (argv) => { const i = argv.indexOf("exec"); return i < 0 ? [] : argv.slice(0, i); };
+  const p3Pinned = (argv, value) => {
+    const g = globalArgs(argv);
+    return g.some((a, i) => a === "-c" && g[i + 1] === value);
+  };
   const freshReadOnly = (argv) => {
     const ex = execArgs(argv);
     return ex.length > 0 && ex[1] !== "resume" && hasArg(argv, "--sandbox", "read-only") &&
-      !argv.includes("resume");
+      !argv.includes("resume") && p3Pinned(argv, 'approval_policy="never"');
   };
+  const resumedReadOnly = (argv) => {
+    const ex = execArgs(argv);
+    return ex[1] === "resume" && !!ex[2] && ex[2] !== "--last" && !ex[2].startsWith("-") &&
+      p3Pinned(argv, 'sandbox_mode="read-only"') && p3Pinned(argv, 'approval_policy="never"');
+  };
+  const talkSafe = (argv) => freshReadOnly(argv) || resumedReadOnly(argv);
   await api("POST", "/api/rooms", { name: "codextalk" });
   await useFakes("codextalk");
   for (const [label, codex] of [
@@ -4839,19 +4855,49 @@ async function main() {
   await say("codextalk", "@codex ARGJSON");
   d = await idle("codextalk");
   const codexSecond = argvFrom(lastAgent(d, "codex"));
-  ok("P3: the next Talk turn does not resume — it is fresh and read-only again",
-    freshReadOnly(codexSecond), JSON.stringify(codexSecond));
+  ok("P3: the next Talk turn resumes the Talk session by id, pinned read-only with approvals never",
+    resumedReadOnly(codexSecond), JSON.stringify(codexSecond));
   ok("P3: back-to-back Talk turns raise no new-conversation notice",
     !d.entries.some((e) => e.meta && e.meta.notice === "codex-talk-fresh"));
   await say("codextalk", "@both ARGJSON");
   d = await idle("codextalk");
-  ok("P3: a Talk @both turn runs Codex fresh and read-only", freshReadOnly(argvFrom(lastAgent(d, "codex"))));
+  ok("P3: a Talk @both turn runs Codex read-only", talkSafe(argvFrom(lastAgent(d, "codex"))),
+    JSON.stringify(argvFrom(lastAgent(d, "codex"))));
   await cfg("codextalk", { agents: { codex: { lurk: true } } });
   await say("codextalk", "@claude LURKARGS");
   d = await idle("codextalk");
   const codexLurk = [...d.entries].reverse().find((e) => e.author === "codex" && e.meta && e.meta.lurk);
-  ok("P3: a Talk listener turn runs Codex fresh and read-only",
-    !!codexLurk && freshReadOnly(argvFrom(codexLurk)), JSON.stringify(codexLurk && argvFrom(codexLurk)));
+  ok("P3: a Talk listener turn runs Codex read-only",
+    !!codexLurk && talkSafe(argvFrom(codexLurk)), JSON.stringify(codexLurk && argvFrom(codexLurk)));
+
+  // A Talk turn that reports no thread id is not resumed (no `--last`).
+  await cfg("codextalk", { agents: { codex: { lurk: false } } });
+  await say("codextalk", "@codex NOTHREAD ARGJSON");
+  d = await idle("codextalk");
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const afterNoThread = argvFrom(lastAgent(d, "codex"));
+  ok("P3: after a Talk turn without a thread id the next Talk turn is fresh, not --last",
+    freshReadOnly(afterNoThread) && !afterNoThread.includes("--last"), JSON.stringify(afterNoThread));
+
+  // On a Codex CLI version that is not verified, Talk never resumes and says so once.
+  const UNVERIFIED_CODEX = path.join(ROOT, "codex-unverified.mjs");
+  fs.writeFileSync(UNVERIFIED_CODEX, `process.env.FAKE_CODEX_VERSION = "codex-cli 9.9.9";\n` +
+    `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
+  await api("POST", "/api/rooms", { name: "codexunverified" });
+  await useFakes("codexunverified");
+  await cfg("codexunverified", { mode: "talk", hopBudget: 0,
+    agents: { claude: { lurk: false }, codex: { lurk: false, command: UNVERIFIED_CODEX } } });
+  await say("codexunverified", "@codex ARGJSON");
+  d = await idle("codexunverified");
+  await say("codexunverified", "@codex ARGJSON");
+  d = await idle("codexunverified");
+  const unverifiedArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P3: an unverified Codex version never resumes in Talk", freshReadOnly(unverifiedArgv),
+    JSON.stringify(unverifiedArgv));
+  ok("P3: …and the room is told once",
+    d.entries.filter((e) => e.meta && e.meta.notice === "codex-talk-unverified").length === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
 
   // A session made in Work is not resumed after the room moves to Talk, and
   // the room says the conversation is new.

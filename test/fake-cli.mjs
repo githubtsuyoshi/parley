@@ -84,6 +84,12 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
+// Hardening P3: Parley asks `codex --version` before resuming in Talk.
+// FAKE_CODEX_VERSION lets a wrapper script pose as an unverified version.
+if (argv.length === 1 && argv[0] === "--version") {
+  process.stdout.write((process.env.FAKE_CODEX_VERSION || "codex-cli 0.0.0-fake") + "\n");
+  process.exit(0);
+}
 // Codex global options may precede `exec` (notably Parley's isolated
 // `--add-dir`). Find the subcommand instead of assuming argv[0].
 const execIndex = argv.indexOf("exec");

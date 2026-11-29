@@ -670,13 +670,43 @@ function claudeTalkConflict(cfg) {
   return null;
 }
 
-// Hardening (P3): a Talk room is read-only for Codex too. Every Talk turn is a
-// fresh `codex exec --sandbox read-only`, and Talk never resumes a Codex
-// session: `exec resume` takes no --sandbox, and whether a resumed session
-// keeps a read-only sandbox has not been verified against the real CLI. Seat
-// settings that would widen the sandbox, change approvals, switch profile or
-// config, or add writable roots are conflicts — refused on save, at launch and
-// by the health check, exactly like Claude's (P2).
+// Hardening (P3): a Talk room is read-only for Codex too. A fresh Talk turn is
+// `codex -c approval_policy="never" exec --sandbox read-only`. `exec resume`
+// takes no --sandbox, so a Talk room resumes only when all of these hold:
+//   - the session was made by a read-only Talk turn that reported an explicit
+//     thread id (origin "talk-ro"; never a Work session, never `--last`);
+//   - the Codex CLI version and OS are ones where a resumed read-only turn was
+//     checked to be denied writes (CODEX_TALK_RESUME_VERIFIED);
+// and the resume pins both settings: -c sandbox_mode="read-only" and
+// -c approval_policy="never". Otherwise the turn starts a new conversation
+// and the room is told. Seat settings that would widen the sandbox, change
+// approvals, switch profile or config, or add writable roots are conflicts —
+// refused on save, at launch and by the health check, as for Claude (P2).
+//
+// Verified with verify_codex_talk_resume.py (hardening P3), 2026-11-29:
+// Codex CLI 0.171.0 on Windows 10 — same thread resumed, write denied.
+// PARLEY_CODEX_TALK_RESUME_VERIFIED ("<version>@<platform>", comma-separated)
+// replaces the list; it exists for the test suite and for re-verification.
+const CODEX_TALK_RESUME_VERIFIED = (process.env.PARLEY_CODEX_TALK_RESUME_VERIFIED ?? "0.171.0@win32")
+  .split(",").map((v) => v.trim()).filter(Boolean);
+const CODEX_TALK_PINS = ["-c", 'approval_policy="never"'];
+const codexVersionCache = new Map();
+async function codexCliVersion(spec) {
+  if (!spec || spec.error) return null;
+  let stamp = "";
+  try { stamp = String(fs.statSync(spec.pre[0] || spec.cmd).mtimeMs); } catch { /* PATH name */ }
+  const key = [spec.cmd, ...spec.pre, stamp].join("\0");
+  if (codexVersionCache.has(key)) return codexVersionCache.get(key);
+  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "" });
+  const m = r.code === 0 ? /^codex-cli\s+(\S+)\s*$/m.exec(String(r.stdout || "")) : null;
+  const version = m ? m[1] : null;
+  codexVersionCache.set(key, version);
+  return version;
+}
+async function codexTalkResumeVerified(spec) {
+  const version = await codexCliVersion(spec);
+  return !!version && CODEX_TALK_RESUME_VERIFIED.includes(`${version}@${process.platform}`);
+}
 const CODEX_TALK_BLOCKED_FLAGS = [
   "--sandbox", "-s", "--config", "-c", "--profile", "-p", "--full-auto",
   "--ask-for-approval", "-a", "--add-dir", "--cd", "-C", "--yolo",
@@ -694,6 +724,14 @@ function codexTalkConflict(cfg) {
     }
   }
   return null;
+}
+
+function noteCodexTalkFresh(room, agent, why) {
+  appendEntry(room, {
+    kind: "system", author: "system",
+    text: `ℹ ${agent} starts a new conversation (${why}), so it re-reads the room instead of resuming.`,
+    meta: { agent, notice: "codex-talk-fresh" },
+  });
 }
 
 // One question for every place that must not start a CLI under a conflict.
@@ -752,9 +790,14 @@ function applyAdapterSession(room, agent, res, epoch) {
   if (epoch !== undefined && epoch !== seatEpoch(room, agent)) return;
   // Retain the effective permissions of the session actually launched, not
   // merely the room default. Consecutive protected turns can resume Plan.
-  if (res.resetSession) room.state.agents[agent].sessionRef = null;
-  else if (res.sessionRef) {
+  if (res.resetSession) {
+    room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
+  } else if (res.sessionRef) {
     room.state.agents[agent].sessionRef = res.sessionRef;
+    // P3: where the session came from. Only "talk-ro" (made by a read-only
+    // Talk turn with an explicit thread id) may be resumed in a Talk room.
+    room.state.agents[agent].sessionOrigin = res.sessionOrigin ?? null;
     // Provenance, where the provider says its sessions carry it: a session
     // created under looser rules must never be silently resumed under
     // stricter ones, and the check on load is what enforces that.
@@ -1117,16 +1160,15 @@ function retireOutdatedSession(room, agent, turnScope = {}) {
     room.state.agents[agent].sessionRef = null;
     saveState(room);
   }
-  // P3: Talk does not resume Codex. A session left from Work, or a legacy
-  // `--last`, is dropped here, and the room is told the conversation is new.
-  if (seat.sessionRef && room.cfg.mode !== "work" && providerIdOf(room, agent) === "codex") {
+  // P3: Talk resumes only a session made by a read-only Talk turn. A session
+  // left from Work, one of unknown origin, or a legacy `--last` is dropped
+  // here, and the room is told the conversation is new.
+  if (seat.sessionRef && room.cfg.mode !== "work" && providerIdOf(room, agent) === "codex" &&
+      (seat.sessionOrigin !== "talk-ro" || seat.sessionRef === "--last")) {
     room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
     saveState(room);
-    appendEntry(room, {
-      kind: "system", author: "system",
-      text: `ℹ ${agent} starts a new conversation: Talk rooms do not resume Codex sessions, so it re-reads the room instead.`,
-      meta: { agent, notice: "codex-talk-fresh" },
-    });
+    noteCodexTalkFresh(room, agent, "its earlier session was not started read-only in Talk");
   }
 }
 
@@ -1545,9 +1587,32 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     const conflict = codexTalkConflict(cfg);
     if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
   }
-  // P3: Talk never resumes. retireOutdatedSession has already dropped any saved
-  // session for a Talk turn; this keeps that true even if a caller skipped it.
-  const sess = talkRoom ? null : room.state.agents[seat].sessionRef;
+  // P3: in Talk, resume only a "talk-ro" session with an explicit id, and only
+  // on a CLI/OS where a resumed read-only turn was verified to be denied writes.
+  const saved = room.state.agents[seat];
+  const spec = resolveCommand(cfg.command);
+  const talkResumeOk = talkRoom ? await codexTalkResumeVerified(spec) : false;
+  let sess = saved.sessionRef;
+  if (talkRoom && !talkResumeOk) {
+    // Say once per seat and CLI version that Talk will not resume this Codex.
+    const version = (await codexCliVersion(spec)) || "unknown";
+    if (saved.talkResumeUnverified !== version) {
+      saved.talkResumeUnverified = version;
+      saveState(room);
+      appendEntry(room, {
+        kind: "system", author: "system",
+        text: `ℹ ${seat} will start a new conversation on every Talk turn: resuming read-only is not verified for Codex CLI ${version} on ${process.platform}.`,
+        meta: { agent: seat, notice: "codex-talk-unverified" },
+      });
+    }
+  }
+  if (talkRoom && sess) {
+    if (saved.sessionOrigin !== "talk-ro" || sess === "--last") sess = null;
+    else if (!talkResumeOk) {
+      sess = null;
+      noteCodexTalkFresh(room, seat, "resuming read-only is not verified for this Codex CLI version");
+    }
+  }
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
   const tmp = path.join(os.tmpdir(), `parley-codex-${crypto.randomUUID()}.txt`);
 
@@ -1560,6 +1625,9 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   // `exec` and `exec resume`; resume rejects it after the subcommand. The root
   // is an isolated per-invocation copy because Codex grants it write access.
   const args = inputDir ? ["--add-dir", inputDir] : [];
+  // P3: Talk pins approvals (and, on resume, the sandbox) as global options.
+  if (talkRoom) args.push(...CODEX_TALK_PINS);
+  if (talkRoom && sess) args.push("-c", 'sandbox_mode="read-only"');
   if (sess === "--last") args.push("exec", "resume", "--last");
   else if (sess) args.push("exec", "resume", sess);
   else args.push("exec", "--sandbox", sandbox, "-C", workDir(room));
@@ -1575,6 +1643,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
 
   const input = briefing ? briefing + "\n\n---\n\n" + prompt : prompt;
   let threadRef = sess || null, acc = "", lastMsg = null, usage = null;
+  let startedThread = null; // P3: only the formal thread.started id counts for Talk
   const seenItems = new Set();
   const onLine = (line) => {
     if (!line.startsWith("{")) return;
@@ -1582,7 +1651,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     if (obj.type === "turn.completed" && obj.usage) {
       usage = { out: obj.usage.output_tokens, reasoning: obj.usage.reasoning_output_tokens };
     }
-    if (obj.type === "thread.started" && obj.thread_id) threadRef = obj.thread_id;
+    if (obj.type === "thread.started" && obj.thread_id) { threadRef = obj.thread_id; startedThread = obj.thread_id; }
     else if (obj.thread_id && (!threadRef || threadRef === "--last")) threadRef = obj.thread_id;
     else if (obj.msg && obj.msg.type === "session_configured" && obj.msg.session_id) threadRef = obj.msg.session_id;
     const item = obj.item;
@@ -1609,7 +1678,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     }
   };
 
-  const r = await runCli(resolveCommand(cfg.command), args, {
+  const r = await runCli(spec, args, {
     cwd: workDir(room), timeoutMs: seatTimeout(room, "codex"), input, onLine, room, agent: "codex",
   });
 
@@ -1627,9 +1696,15 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   }
   const text = fileText ?? lastMsg ?? (acc || null);
   if (!text && !allowEmpty) throw new AdapterError("codex returned an empty reply");
-  // P3: a Talk session is never kept, so the next Talk turn starts fresh too.
-  if (talkRoom) return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
-  return { text: text || "", emptyReply: !text, sessionRef: threadRef || "--last", sentinelThread: !threadRef || threadRef === "--last", usage };
+  // P3: a Talk session is kept only with an explicit thread id and only where
+  // resuming it read-only is verified; otherwise the next Talk turn is fresh.
+  if (talkRoom) {
+    if (startedThread && startedThread !== "--last" && talkResumeOk) {
+      return { text: text || "", emptyReply: !text, sessionRef: startedThread, sessionOrigin: "talk-ro", sentinelThread: false, usage };
+    }
+    return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
+  }
+  return { text: text || "", emptyReply: !text, sessionRef: threadRef || "--last", sessionOrigin: "work", sentinelThread: !threadRef || threadRef === "--last", usage };
 }
 
 // `auto` is Parley's "follow the room", matching Claude's field, rather than one
