@@ -2680,8 +2680,10 @@ async function subscriptionVerdict(room, seat, spec) {
   const args = pid === "claude" ? ["auth", "status", "--json"] : ["login", "status"];
   const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env: childEnvFor(room, seat) });
   const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
-  const verdict = r.timedOut || r.spawnError
-    ? { ok: false, reason: `the ${pid} sign-in check ${r.timedOut ? "timed out" : "could not run"}` }
+  // A launch failure stays as actionable as on a turn: name the OS error.
+  const verdict = r.spawnError
+    ? { ok: false, reason: `could not launch ${pid}: ${String(r.stderr || "spawn failed").trim().slice(0, 200)}` }
+    : r.timedOut ? { ok: false, reason: `the ${pid} sign-in check timed out` }
     : pid === "claude" ? claudeAuthVerdict(r.code, r.stdout) : codexLoginVerdict(r.code, text);
   if (verdict.ok) subscriptionChecks.set(key, { at: Date.now(), verdict });
   else subscriptionChecks.delete(key);
