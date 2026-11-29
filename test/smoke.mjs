@@ -5029,7 +5029,8 @@ async function main() {
     "#!/usr/bin/env node",
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
-    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }",
+    // An unverified version: Talk resume stays off, exactly as in production.
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.1-unverified'); process.exit(0); }",
     `const LOG = ${JSON.stringify(contLog)};`,
     `const FINDING = ${JSON.stringify(FINDING)};`,
     "const argv = process.argv.slice(2);",
