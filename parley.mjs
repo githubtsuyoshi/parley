@@ -23,6 +23,7 @@ import { normalizeHopBudget, requireRoomHopBudget, requireMessageHopBudget,
   snapshotAccounting, newCapEdges } from "./lib/budget-policy.mjs";
 import { createCausalCoordinator as coordinateCausal } from "./lib/causal-coordinator.mjs";
 import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
+import { parseVerifiedList, acceptsAnyVersion, parseCodexVersion, talkResumeVerified } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
 
@@ -683,12 +684,11 @@ function claudeTalkConflict(cfg) {
 // approvals, switch profile or config, or add writable roots are conflicts —
 // refused on save, at launch and by the health check, as for Claude (P2).
 //
-// Verified with verify_codex_talk_resume.py (hardening P3), 2026-11-29:
-// Codex CLI 0.171.0 on Windows 10 — same thread resumed, write denied.
-// PARLEY_CODEX_TALK_RESUME_VERIFIED ("<version>@<platform>", comma-separated)
-// replaces the list; it exists for the test suite and for re-verification.
-const CODEX_TALK_RESUME_VERIFIED = (process.env.PARLEY_CODEX_TALK_RESUME_VERIFIED ?? "0.171.0@win32")
-  .split(",").map((v) => v.trim()).filter(Boolean);
+// The verified list lives in lib/codex-talk-resume.mjs (Codex CLI 0.171.0 on
+// Windows 10, checked with verify_codex_talk_resume.py on 2026-11-29).
+// PARLEY_CODEX_TALK_RESUME_VERIFIED replaces it, for the test suite and for
+// re-verification; its "*" (tests only) accepts any CLI without probing it.
+const CODEX_TALK_RESUME_VERIFIED = parseVerifiedList(process.env.PARLEY_CODEX_TALK_RESUME_VERIFIED);
 const CODEX_TALK_PINS = ["-c", 'approval_policy="never"'];
 const codexVersionCache = new Map();
 async function codexCliVersion(spec) {
@@ -698,14 +698,13 @@ async function codexCliVersion(spec) {
   const key = [spec.cmd, ...spec.pre, stamp].join("\0");
   if (codexVersionCache.has(key)) return codexVersionCache.get(key);
   const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "" });
-  const m = r.code === 0 ? /^codex-cli\s+(\S+)\s*$/m.exec(String(r.stdout || "")) : null;
-  const version = m ? m[1] : null;
+  const version = parseCodexVersion(r.code, r.stdout);
   codexVersionCache.set(key, version);
   return version;
 }
 async function codexTalkResumeVerified(spec) {
-  const version = await codexCliVersion(spec);
-  return !!version && CODEX_TALK_RESUME_VERIFIED.includes(`${version}@${process.platform}`);
+  if (acceptsAnyVersion(CODEX_TALK_RESUME_VERIFIED)) return true;
+  return talkResumeVerified(await codexCliVersion(spec), process.platform, CODEX_TALK_RESUME_VERIFIED);
 }
 const CODEX_TALK_BLOCKED_FLAGS = [
   "--sandbox", "-s", "--config", "-c", "--profile", "-p", "--full-auto",

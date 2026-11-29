@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { newCapEdges, publicRelayRun, normalizeHopBudget, requireMessageHopBudget, resolveRelaySafetyLimit } from "../lib/budget-policy.mjs";
 import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
+import { DEFAULT_VERIFIED, parseVerifiedList, acceptsAnyVersion, parseCodexVersion, talkResumeVerified } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
   const room = { generation: 1, entries: [], state: { agents: { a: { cursor: 0 }, b: { cursor: 0 } } } };
@@ -160,4 +161,39 @@ test("claude auth: reads loggedIn whatever the exit code", async () => {
 test("claude auth: an older CLI or a missing binary is unknown, not logged out", async () => {
   assert.equal(await claudeLoggedIn(fakeClaude(`process.stderr.write("error: unknown command 'auth'"); process.exit(1);`)), null);
   assert.equal(await claudeLoggedIn({ cmd: join(tmpdir(), "no-such-claude-binary"), pre: [] }), null);
+});
+
+// Hardening P3: which Codex CLI versions may resume a session in a Talk room.
+test("P3: only the verified Codex CLI version and OS may resume in Talk", () => {
+  const list = parseVerifiedList(undefined);
+  assert.deepEqual(list, DEFAULT_VERIFIED);
+  assert.deepEqual(list, ["0.171.0@win32"]);
+  assert.equal(talkResumeVerified("0.171.0", "win32", list), true);
+  assert.equal(talkResumeVerified("0.171.0", "linux", list), false);
+  assert.equal(talkResumeVerified("0.171.0", "darwin", list), false);
+  assert.equal(talkResumeVerified("0.172.0", "win32", list), false);
+  assert.equal(talkResumeVerified("0.170.9", "win32", list), false);
+  assert.equal(talkResumeVerified(null, "win32", list), false);
+  assert.equal(acceptsAnyVersion(list), false);
+});
+
+test("P3: the verified list can be replaced, and only '*' accepts any version", () => {
+  assert.deepEqual(parseVerifiedList(" 0.171.0@win32 , 0.180.0@linux ,"), ["0.171.0@win32", "0.180.0@linux"]);
+  assert.deepEqual(parseVerifiedList(""), []);
+  assert.equal(talkResumeVerified("0.171.0", "win32", parseVerifiedList("")), false);
+  assert.equal(acceptsAnyVersion(parseVerifiedList("*")), true);
+  assert.equal(talkResumeVerified(null, "win32", ["*"]), true);
+  assert.equal(acceptsAnyVersion(["0.171.0@win32"]), false);
+});
+
+test("P3: codex --version output is parsed strictly", () => {
+  assert.equal(parseCodexVersion(0, "codex-cli 0.171.0\n"), "0.171.0");
+  assert.equal(parseCodexVersion(0, "codex-cli 0.171.0\r\n"), "0.171.0");
+  assert.equal(parseCodexVersion(0, "codex-cli 0.0.0-fake\n"), "0.0.0-fake");
+  assert.equal(parseCodexVersion(1, "codex-cli 0.171.0\n"), null);
+  assert.equal(parseCodexVersion(0, "codex 0.171.0\n"), null);
+  assert.equal(parseCodexVersion(0, "codex-cli\n"), null);
+  assert.equal(parseCodexVersion(0, "codex-cli 0.171\n"), null);
+  assert.equal(parseCodexVersion(0, ""), null);
+  assert.equal(parseCodexVersion(0, undefined), null);
 });

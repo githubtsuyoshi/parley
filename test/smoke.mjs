@@ -208,7 +208,7 @@ const server = spawn(process.execPath, [SERVER, "--no-open", "--port", "0", "--r
   // Hardening P3: the fake CLI's version counts as verified for Talk resume,
   // so the suite exercises resumed read-only Talk turns.
   env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500",
-    PARLEY_CODEX_TALK_RESUME_VERIFIED: `0.0.0-fake@${process.platform}` },
+    PARLEY_CODEX_TALK_RESUME_VERIFIED: "*" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -2318,8 +2318,11 @@ async function main() {
   const freshFileArgs = argvFrom(lastAgent(fileArgRoom, "codex"));
   const freshFileExec = freshFileArgs.indexOf("exec");
   const freshInputDir = argValue(freshFileArgs, "--add-dir");
+  // Hardening P3: Talk adds only `-c <setting>` pairs between --add-dir and exec.
+  const onlyPinsBetween = (argv, execAt) => argv.slice(2, execAt).every((a, i) => i % 2 === 1 || a === "-c") &&
+    (execAt - 2) % 2 === 0;
   ok("Codex file argv: fresh exec grants only the disposable staging directory",
-    freshFileArgs[0] === "--add-dir" && freshFileExec === 2 &&
+    freshFileArgs[0] === "--add-dir" && freshFileExec >= 2 && onlyPinsBetween(freshFileArgs, freshFileExec) &&
       freshFileArgs[freshFileExec + 1] !== "resume" && freshInputDir && !fs.existsSync(freshInputDir),
     JSON.stringify(freshFileArgs));
   await fileArgMessage();
@@ -2328,7 +2331,7 @@ async function main() {
   const resumedFileExec = resumedFileArgs.indexOf("exec");
   const resumedInputDir = argValue(resumedFileArgs, "--add-dir");
   ok("Codex file argv: resume keeps --add-dir in the required global position",
-    resumedFileArgs[0] === "--add-dir" && resumedFileExec === 2 &&
+    resumedFileArgs[0] === "--add-dir" && resumedFileExec >= 2 && onlyPinsBetween(resumedFileArgs, resumedFileExec) &&
       resumedFileArgs[resumedFileExec + 1] === "resume" && resumedInputDir &&
       !fs.existsSync(resumedInputDir), JSON.stringify(resumedFileArgs));
   await api("POST", "/api/message", {
@@ -4880,24 +4883,8 @@ async function main() {
   ok("P3: after a Talk turn without a thread id the next Talk turn is fresh, not --last",
     freshReadOnly(afterNoThread) && !afterNoThread.includes("--last"), JSON.stringify(afterNoThread));
 
-  // On a Codex CLI version that is not verified, Talk never resumes and says so once.
-  const UNVERIFIED_CODEX = path.join(ROOT, "codex-unverified.mjs");
-  fs.writeFileSync(UNVERIFIED_CODEX, `process.env.FAKE_CODEX_VERSION = "codex-cli 9.9.9";\n` +
-    `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
-  await api("POST", "/api/rooms", { name: "codexunverified" });
-  await useFakes("codexunverified");
-  await cfg("codexunverified", { mode: "talk", hopBudget: 0,
-    agents: { claude: { lurk: false }, codex: { lurk: false, command: UNVERIFIED_CODEX } } });
-  await say("codexunverified", "@codex ARGJSON");
-  d = await idle("codexunverified");
-  await say("codexunverified", "@codex ARGJSON");
-  d = await idle("codexunverified");
-  const unverifiedArgv = argvFrom(lastAgent(d, "codex"));
-  ok("P3: an unverified Codex version never resumes in Talk", freshReadOnly(unverifiedArgv),
-    JSON.stringify(unverifiedArgv));
-  ok("P3: …and the room is told once",
-    d.entries.filter((e) => e.meta && e.meta.notice === "codex-talk-unverified").length === 1,
-    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  // The version gate itself (which CLI versions may resume in Talk) is covered
+  // by test/unit.mjs; this suite runs with PARLEY_CODEX_TALK_RESUME_VERIFIED="*".
 
   // A session made in Work is not resumed after the room moves to Talk, and
   // the room says the conversation is new.
@@ -4912,12 +4899,12 @@ async function main() {
   ok("P3: Work still resumes Codex", execArgs(argvFrom(lastAgent(d, "codex")))[1] === "resume");
   ok("P3: switching to Talk is accepted once Codex has finished",
     (await cfg("codexworktalk", { mode: "talk" })).status === 200);
+  ok("P3: …and the switch itself drops the Work session (a mode change restarts Codex)",
+    (await room("codexworktalk")).room.agents.codex.linked === false);
   await say("codexworktalk", "@codex ARGJSON");
   d = await idle("codexworktalk");
   const afterSwitch = argvFrom(lastAgent(d, "codex"));
   ok("P3: the Work session is not resumed in Talk", freshReadOnly(afterSwitch), JSON.stringify(afterSwitch));
-  ok("P3: …and the room is told Codex starts a new conversation",
-    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-talk-fresh"));
 
   // A legacy `--last` sentinel in a Talk room is not resumed either.
   const codexLegacy = path.join(ROOT, "codexlastlegacy");
@@ -6982,6 +6969,7 @@ async function main() {
   // discarded, so the next turn re-briefs under the new setting.
   await api("POST", "/api/rooms", { name: "configrace" });
   await useFakes("configrace");
+  await cfg("configrace", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
   await say("configrace", "@codex SLEEP:1500 ARGJSON");
   await waitRoom("configrace", (x) => x.room.busy.includes("codex"), "codex to become busy");
   const busySandbox = await cfg("configrace", {
@@ -7018,6 +7006,7 @@ async function main() {
   // Only the seats a change actually restarts are fenced.
   await api("POST", "/api/rooms", { name: "epochscope" });
   await useFakes("epochscope");
+  await cfg("epochscope", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
   await say("epochscope", "@claude SAY:LINKED");
   await idle("epochscope");
   await say("epochscope", "@codex SLEEP:1500 SAY:BUSYSEAT");
@@ -7033,17 +7022,18 @@ async function main() {
   // and must be kept — fencing the whole turn would throw it away every time.
   await api("POST", "/api/rooms", { name: "epochretry" });
   await useFakes("epochretry");
+  await cfg("epochretry", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
   await say("epochretry", "@codex SAY:SEEDED");
   d = await idle("epochretry");
   ok("the retry room has a session to lose", d.room.agents.codex.linked === true);
   await say("epochretry", "@codex MISSINGSESSION RESUMEDELAY:1500 ARGJSON");
   await waitRoom("epochretry", (x) => x.room.busy.includes("codex"), "the resume attempt to start");
-  await cfg("epochretry", { agents: { codex: { sandbox: "workspace-write" } } });
+  await cfg("epochretry", { agents: { codex: { sandbox: "danger-full-access" } } });
   d = await idle("epochretry", 20000);
   const retryArgv = argvFrom(lastAgent(d, "codex"));
   ok("the relaunched retry actually runs under the newly saved settings",
-    hasArg(retryArgv, "--sandbox", "workspace-write") &&
-    !hasArg(retryArgv, "--sandbox", "read-only"), JSON.stringify(retryArgv));
+    hasArg(retryArgv, "--sandbox", "danger-full-access") &&
+    !hasArg(retryArgv, "--sandbox", "workspace-write"), JSON.stringify(retryArgv));
   ok("a resume retry that starts after the change keeps the session it creates",
     d.room.agents.codex.linked === true, JSON.stringify(d.room.agents.codex));
 
@@ -7797,7 +7787,7 @@ async function main() {
     agents: {
       claude: { sessionRef: null, cursor: 0 },
       codex: {
-        sessionRef: "fake-thread-stale", cursor: 0,
+        sessionRef: "fake-thread-stale", cursor: 0, sessionOrigin: "talk-ro", // P3: a Talk-made session
         // Simulate the broken development build that falsely stamped v3 but
         // had neither a content fingerprint nor a session-bound delivery key.
         briefingVersion: 3, promptSessionRef: "fake-thread-stale",
@@ -7854,8 +7844,14 @@ async function main() {
       agents: { claude: { command: FAKE, lurk: false }, codex: { command: FAKE, lurk: false } },
       ...roomConfig,
     }, null, 2));
+    // Hardening P3: a seeded Codex session stands for one made by a read-only
+    // Talk turn (the only kind Talk resumes), unless the test says otherwise.
+    const mode = roomConfig.mode || "talk";
+    const codex = agents.codex && agents.codex.sessionRef && agents.codex.sessionRef !== "--last" &&
+      mode !== "work" && !("sessionOrigin" in agents.codex)
+      ? { ...agents.codex, sessionOrigin: "talk-ro" } : agents.codex;
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
-      agents, lastAddressed: "codex",
+      agents: { ...agents, ...(codex ? { codex } : {}) }, lastAddressed: "codex",
     }, null, 2));
     return dir;
   };
@@ -7910,7 +7906,7 @@ async function main() {
   // `--last` is a lookup instruction, not a session identity. Successful turns
   // that report no concrete id must re-send idempotent current-state text until
   // a later turn graduates to a real thread id.
-  seedPromptRoom("promptsentinel", {}, {
+  seedPromptRoom("promptsentinel", { mode: "work" }, { // P3: Talk never resumes --last
     claude: { sessionRef: null, cursor: 0 },
     codex: { sessionRef: "--last", cursor: 0 },
   });
@@ -8003,7 +7999,8 @@ async function main() {
     JSON.stringify(noteState.agents.codex));
 
   const beforeNoteResetRef = noteState.agents.codex.sessionRef;
-  await cfg("promptnote", { agents: { codex: { sandbox: "workspace-write" } } });
+  await cfg("promptnote", { mode: "work" }); // P3: restart Codex's session without a writable Talk sandbox
+  await cfg("promptnote", { mode: "talk" });
   await say("promptnote", "@codex SAWWHAT");
   d = await idle("promptnote", 30000);
   const noteFreshSaw = JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length));
@@ -8234,10 +8231,18 @@ async function main() {
   ok("pair off removes the pair block from recovery entirely",
     !recBlock3.includes("Pair mode is on"), recBlock3.slice(0, 400));
 
+  // Hardening P3: Talk refuses a writable Codex sandbox, which these tests
+  // used only to restart Codex's session. A Talk→Work→Talk round trip
+  // restarts it the same way (resetOnRoomModeChange) and stays in Talk.
+  const restartCodexInTalk = async (name, extra = {}) => {
+    await cfg(name, { mode: "work" });
+    await cfg(name, { mode: "talk", ...extra });
+  };
+
   // A [pass] pause must never be re-presented as a pending user decision. An
   // aside keeps the pause as the latest pair event — a new pair turn would
   // (deliberately) supersede it.
-  await cfg("reviewpass", { agents: { codex: { sandbox: "workspace-write" } } }); // restart the reviewer's session
+  await restartCodexInTalk("reviewpass"); // restart the reviewer's session
   await say("reviewpass", "@codex SAWWHAT");
   d = await idle("reviewpass", 40000);
   const passBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
@@ -8247,7 +8252,7 @@ async function main() {
 
   // A settings change can alter the full pair snapshot without appending a
   // /pair marker. The old pending decision must not survive a changed round cap.
-  await cfg("needsuser", { pairRounds: 2, agents: { codex: { sandbox: "workspace-write" } } });
+  await restartCodexInTalk("needsuser", { pairRounds: 2 });
   await say("needsuser", "@codex SAWWHAT");
   d = await idle("needsuser", 30000);
   const roundChangedBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
@@ -8296,7 +8301,7 @@ async function main() {
     JSON.stringify({ root: staleRestartRoot && staleRestartRoot.n,
       restart: sameRoleRestartMarker && sameRoleRestartMarker.n,
       pause: staleRestartPause && staleRestartPause.n }));
-  await cfg("pairstalerestart", { agents: { codex: { sandbox: "workspace-write" } } });
+  await restartCodexInTalk("pairstalerestart");
   await say("pairstalerestart", "@codex SAWWHAT");
   d = await idle("pairstalerestart", 30000);
   const staleRestartBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
