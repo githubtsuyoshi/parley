@@ -4971,7 +4971,7 @@ async function main() {
 
   // Work→Talk: the existing mode-switch notice names the Codex seat.
   ok("P3: the Work→Talk switch notice says Codex starts a fresh session",
-    (await room("codexworktalk")).entries.some((e) => e.kind === "system" &&
+    (await idle("codexworktalk")).entries.some((e) => e.kind === "system" &&
       /fresh session so the permission change applies/.test(e.text || "") && /codex/.test(e.text || "")));
 
   // A session made in Work is not resumed after the room moves to Talk, and
