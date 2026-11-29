@@ -7397,8 +7397,17 @@ async function main() {
   await say("epochretry", "@codex SAY:SEEDED");
   d = await idle("epochretry");
   ok("the retry room has a session to lose", d.room.agents.codex.linked === true);
-  await say("epochretry", "@codex MISSINGSESSION RESUMEDELAY:1500 ARGJSON");
+  const epochAuthBefore = fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0;
+  await say("epochretry", "@codex MISSINGSESSION RESUMEDELAY:2500 ARGJSON");
   await waitRoom("epochretry", (x) => x.room.busy.includes("codex"), "the resume attempt to start");
+  // Hardening P1: each turn first checks the sign-in; change the settings
+  // only once that check is done and the resume process itself is running.
+  for (let i = 0; i < 100; i++) {
+    const n = fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0;
+    if (n > epochAuthBefore) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await new Promise((r) => setTimeout(r, 800));
   await cfg("epochretry", { agents: { codex: { sandbox: "danger-full-access" } } });
   d = await idle("epochretry", 20000);
   const retryArgv = argvFrom(lastAgent(d, "codex"));
