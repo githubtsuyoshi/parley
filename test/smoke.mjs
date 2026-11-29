@@ -8262,7 +8262,7 @@ async function main() {
 
   // Supersession is an event, not just a comparison against today's values.
   // Returning to the original cap must not make the old question current again.
-  await cfg("needsuser", { pairRounds: 0, agents: { codex: { sandbox: "read-only" } } });
+  await restartCodexInTalk("needsuser", { pairRounds: 0 }); // P3: restart without a writable Talk sandbox
   await say("needsuser", "@codex SAWWHAT");
   d = await idle("needsuser", 30000);
   const roundRevertedBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
