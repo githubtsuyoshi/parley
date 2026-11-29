@@ -4969,10 +4969,6 @@ async function main() {
     freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
   ok("P3: …and the room is told why", gateNotices(d.entries, "attachment") >= 1);
 
-  // Work→Talk: the existing mode-switch notice names the Codex seat.
-  ok("P3: the Work→Talk switch notice says Codex starts a fresh session",
-    (await idle("codexworktalk")).entries.some((e) => e.kind === "system" &&
-      /fresh session so the permission change applies/.test(e.text || "") && /codex/.test(e.text || "")));
 
   // A session made in Work is not resumed after the room moves to Talk, and
   // the room says the conversation is new.
@@ -4989,6 +4985,9 @@ async function main() {
     (await cfg("codexworktalk", { mode: "talk" })).status === 200);
   ok("P3: …and the switch itself drops the Work session (a mode change restarts Codex)",
     (await room("codexworktalk")).room.agents.codex.linked === false);
+  ok("P3: …and the existing mode-switch notice says Codex starts a fresh session",
+    (await idle("codexworktalk")).entries.some((e) => e.kind === "system" &&
+      /fresh session so the permission change applies/.test(e.text || "") && /codex/.test(e.text || "")));
   await say("codexworktalk", "@codex ARGJSON");
   d = await idle("codexworktalk");
   const afterSwitch = argvFrom(lastAgent(d, "codex"));
