@@ -5017,6 +5017,65 @@ async function main() {
   ok("P4: …and a concrete thread id is still resumed in Work",
     workResumed[1] === "resume" && /^fake-thread-/.test(workResumed[2] || ""), JSON.stringify(workResumed));
 
+  // Hardening P3 follow-up: Talk never resumes Codex, so a pair review must
+  // carry on through Parley's own record. The reviewer below remembers
+  // nothing between calls: it asks for a fix unless the fix is in what it is
+  // given, and approves only if its own earlier finding AND the worker's fix
+  // both reach this fresh session. Every review must be a fresh read-only exec.
+  const contLog = path.join(ROOT, "pair-continuity-reviews.jsonl");
+  const contReviewer = path.join(ROOT, "pair-continuity-reviewer.mjs");
+  const FINDING = "R001: the parser drops the last line of the input. Please fix it.";
+  fs.writeFileSync(contReviewer, [
+    "#!/usr/bin/env node",
+    "import fs from 'node:fs';",
+    "import crypto from 'node:crypto';",
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }",
+    `const LOG = ${JSON.stringify(contLog)};`,
+    `const FINDING = ${JSON.stringify(FINDING)};`,
+    "const argv = process.argv.slice(2);",
+    "const lastFile = argv[argv.indexOf('--output-last-message') + 1];",
+    "let raw = '';",
+    "process.stdin.setEncoding('utf8');",
+    "process.stdin.on('data', (c) => { raw += c; });",
+    "process.stdin.on('end', () => {",
+    "  const review = raw.includes('you are the reviewer');",
+    "  const fixed = raw.includes('Fixed as requested');",
+    "  const remembers = raw.includes(FINDING);",
+    "  const reply = !review ? '[pass]' : !fixed ? FINDING : remembers ? '[approve]'",
+    "    : 'I cannot see my earlier finding or what was fixed, so I cannot approve. NOCONTEXT';",
+    "  fs.appendFileSync(LOG, JSON.stringify({ argv, review, fixed, remembers, reply }) + '\\n');",
+    "  if (lastFile) fs.writeFileSync(lastFile, reply, 'utf8');",
+    "  const out = (v) => process.stdout.write(JSON.stringify(v) + '\\n');",
+    "  out({ type: 'thread.started', thread_id: 'fake-continuity-' + crypto.randomUUID() });",
+    "  out({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: reply } });",
+    "  out({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 2 } });",
+    "});",
+    "",
+  ].join("\n"));
+  await api("POST", "/api/rooms", { name: "paircontinuity" });
+  await useFakes("paircontinuity");
+  await cfg("paircontinuity", { mode: "talk", agents: { claude: { lurk: false }, codex: { lurk: false, command: contReviewer } } });
+  await say("paircontinuity", "/pair start @claude SAY:PARSERV1");
+  d = await idle("paircontinuity", 90000);
+  const contCalls = fs.existsSync(contLog)
+    ? fs.readFileSync(contLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const contReviews = contCalls.filter((c) => c.review);
+  ok("Talk pair: the first review asks for a fix (REVISE)",
+    contReviews.length >= 1 && contReviews[0].reply === FINDING, JSON.stringify(contReviews.map((c) => c.reply)));
+  ok("Talk pair: the worker then runs a fix round",
+    d.entries.some((e) => e.meta && e.meta.pair === "fix"));
+  ok("Talk pair: the fresh re-review session receives both its earlier finding and the fix",
+    contReviews.length === 2 && contReviews[1].fixed && contReviews[1].remembers,
+    JSON.stringify(contReviews.map(({ fixed, remembers, reply }) => ({ fixed, remembers, reply }))));
+  ok("Talk pair: …and approves (PASS)",
+    d.entries.some((e) => e.kind === "system" && /✅ codex approved/.test(e.text || "")),
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  ok("Talk pair: every Codex call was a fresh read-only exec, never resumed",
+    contCalls.length >= 2 && contCalls.every((c) => freshReadOnly(c.argv)),
+    JSON.stringify(contCalls.map((c) => c.argv.slice(0, 8))));
+  await say("paircontinuity", "/pair end");
+  await idle("paircontinuity");
+
   // A legacy `--last` sentinel in a Talk room is not resumed either.
   const codexLegacy = path.join(ROOT, "codexlastlegacy");
   fs.mkdirSync(path.join(codexLegacy, "workspace"), { recursive: true });
