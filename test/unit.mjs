@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { newCapEdges, publicRelayRun, normalizeHopBudget, requireMessageHopBudget, resolveRelaySafetyLimit } from "../lib/budget-policy.mjs";
 import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
+import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict } from "../lib/billing.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
@@ -219,4 +220,40 @@ test("P3: only a Codex config without sandbox/approval/profile/Windows settings 
   const marked = codexConfigVerdict('[windows]\nsandbox = "PARLEY-SECRET-MARK-42"\n');
   assert.equal(marked.ok, false);
   assert.ok(!/PARLEY-SECRET-MARK-42|windows\]|sandbox =/.test(marked.reason), marked.reason);
+});
+
+// Hardening P1: subscription-only billing.
+test("P1: subscription mode strips every billing variable, case-insensitively", () => {
+  const env = { PATH: "/bin", HOME: "/h", ANTHROPIC_API_KEY: "a", anthropic_auth_token: "b", OPENAI_API_KEY: "c",
+    CODEX_API_KEY: "d", CLAUDE_CODE_USE_BEDROCK: "1", OPENAI_BASE_URL: "x", ANTHROPIC_BASE_URL: "y" };
+  const out = subscriptionEnv(env);
+  assert.deepEqual(Object.keys(out).sort(), ["HOME", "PATH"]);
+  assert.equal(env.ANTHROPIC_API_KEY, "a"); // the parent's environment is untouched
+  for (const k of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"]) assert.ok(BILLING_ENV.includes(k));
+});
+
+test("P1: billing is subscription unless the room says exactly api", () => {
+  assert.equal(billingModeOf({}), "subscription");
+  assert.equal(billingModeOf(null), "subscription");
+  assert.equal(billingModeOf({ billing: "API" }), "subscription");
+  assert.equal(billingModeOf({ billing: "api" }), "api");
+});
+
+test("P1: only a claude.ai login passes the Claude check", () => {
+  assert.equal(claudeAuthVerdict(0, JSON.stringify({ loggedIn: true, authMethod: "claude.ai" })).ok, true);
+  for (const [code, out] of [
+    [0, JSON.stringify({ loggedIn: true, authMethod: "api_key" })],
+    [0, JSON.stringify({ loggedIn: true })],
+    [0, JSON.stringify({ loggedIn: false, authMethod: "claude.ai" })],
+    [0, "not json"], [0, ""], [1, JSON.stringify({ loggedIn: true, authMethod: "claude.ai" })],
+  ]) assert.equal(claudeAuthVerdict(code, out).ok, false, out);
+  assert.ok(!claudeAuthVerdict(0, JSON.stringify({ loggedIn: true, authMethod: "api_key", email: "me@x" })).reason.includes("me@x"));
+});
+
+test("P1: only the exact ChatGPT line passes the Codex check", () => {
+  assert.equal(codexLoginVerdict(0, "Logged in using ChatGPT\n").ok, true);
+  for (const [code, out] of [
+    [0, "Logged in using an API key"], [0, "Not logged in"], [0, "Logged in using ChatGPT\nalso API key"],
+    [0, "Not logged in using ChatGPT; logged in using an API key"], [0, ""], [1, "Logged in using ChatGPT"],
+  ]) assert.equal(codexLoginVerdict(code, out).ok, false, out);
 });

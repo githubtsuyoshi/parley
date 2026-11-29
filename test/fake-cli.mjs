@@ -90,6 +90,26 @@ if (argv.length === 1 && argv[0] === "--version") {
   process.stdout.write((process.env.FAKE_CODEX_VERSION || "codex-cli 0.0.0-fake") + "\n");
   process.exit(0);
 }
+// Hardening P1: Parley asks how the CLI is signed in before each launch.
+// FAKE_CLAUDE_AUTH_METHOD / FAKE_CODEX_LOGIN let a wrapper pose as an API-key
+// login (or anything else); FAKE_AUTH_FAIL makes the check fail. Every check
+// is recorded in FAKE_AUTH_LOG (cwd and which billing variables it could see).
+const BILLING_VARS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+const visibleBillingVars = () => BILLING_VARS.filter((k) => process.env[k] !== undefined);
+const authCheck = (argv[0] === "auth" && argv[1] === "status") ? "claude" : (argv[0] === "login" && argv[1] === "status") ? "codex" : null;
+if (authCheck) {
+  if (process.env.FAKE_AUTH_LOG) {
+    fs.appendFileSync(process.env.FAKE_AUTH_LOG, JSON.stringify({ check: authCheck, cwd: process.cwd(), keys: visibleBillingVars() }) + "\n");
+  }
+  if (process.env.FAKE_AUTH_FAIL) process.exit(1);
+  if (authCheck === "claude") {
+    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: process.env.FAKE_CLAUDE_AUTH_METHOD || "claude.ai", email: "fake@example.invalid" }) + "\n");
+  } else {
+    process.stderr.write((process.env.FAKE_CODEX_LOGIN || "Logged in using ChatGPT") + "\n");
+  }
+  process.exit(0);
+}
 // Codex global options may precede `exec` (notably Parley's isolated
 // `--add-dir`). Find the subcommand instead of assuming argv[0].
 const execIndex = argv.indexOf("exec");
@@ -372,6 +392,9 @@ if (after("HOPRESULT:")) {
   reply = argvReply();
 } else if (isPeerRequest && has("HOPVERSION", prompt)) {
   reply = prompt.startsWith("[Update to your standing instructions") ? "HOPVERSIONYES" : "HOPVERSIONNO";
+} else if (has("ENVKEYS")) {
+  // Hardening P1: which billing variables this turn's process could see.
+  reply = "ENVKEYS " + JSON.stringify(visibleBillingVars());
 } else if (has("ARGJSON")) {
   // Diagnostic argv often contains the standing contract's literal @example.
   // Keep that data inspectable without turning the diagnostic reply into an

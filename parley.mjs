@@ -26,6 +26,7 @@ import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
+import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict } from "./lib/billing.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Keep the browser and backend on the same build. Previously the server read
@@ -711,7 +712,7 @@ async function codexCliVersion(spec) {
   try { stamp = String(fs.statSync(spec.pre[0] || spec.cmd).mtimeMs); } catch { /* PATH name */ }
   const key = [spec.cmd, ...spec.pre, stamp].join("\0");
   if (codexVersionCache.has(key)) return codexVersionCache.get(key);
-  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "" });
+  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "", env: subscriptionEnv(process.env) });
   const version = parseCodexVersion(r.code, r.stdout);
   codexVersionCache.set(key, version);
   return version;
@@ -1022,7 +1023,7 @@ function launchDetached(command, args, options = {}) {
  * Spawn a CLI, feed `input` on stdin, stream stdout lines to onLine,
  * enforce a timeout. Registers the child on room.procs[agent] so /stop works.
  */
-function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
+function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env }) {
   return new Promise((resolve) => {
     if (spec.error) return resolve({ code: -1, stdout: "", stderr: spec.error, spawnError: true });
     const run = room && agent ? room.runs.get(agent) : null;
@@ -1040,7 +1041,7 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
     try {
       child = spawn(spec.cmd, [...spec.pre, ...args], {
         cwd,
-        env: process.env,
+        env: env || process.env,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         // A separate POSIX process group lets Stop/timeout terminate tools and
@@ -1491,6 +1492,7 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
     const conflict = claudeTalkConflict(cfg);
     if (conflict) throw new AdapterError(`Claude seat "${seat}" was not started: ${conflict}`);
   }
+  await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
   // Every Talk turn — ordinary, resumed or listener — is protected, so it runs
   // under Plan. For a seat without Full access (the only kind Talk allows),
   // Plan is a flag on the same native session, so the session scope and
@@ -1588,6 +1590,7 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 
   const r = await runCli(resolveCommand(cfg.command), args, {
     cwd: workDir(room), timeoutMs: seatTimeout(room, "claude"), input, onLine, room, agent: "claude",
+    env: childEnvFor(room, seat), // P1
   });
 
   if (r.stopped) throw new AdapterError("claude was stopped by you", { stopped: true });
@@ -1620,6 +1623,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     const conflict = codexTalkConflict(cfg);
     if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
   }
+  await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
   // P3: in Talk, resume only a "talk-ro" session with an explicit id, and only
   // under the verified conditions (version, OS, config, launch shape).
   const saved = room.state.agents[seat];
@@ -1709,6 +1713,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
 
   const r = await runCli(spec, args, {
     cwd: workDir(room), timeoutMs: seatTimeout(room, "codex"), input, onLine, room, agent: "codex",
+    env: childEnvFor(room, seat), // P1
   });
 
   let fileText = null;
@@ -2649,7 +2654,46 @@ const AUTH_HINTS = {
     how: "Run `gemini` once in a terminal and complete the login, or set GEMINI_API_KEY.",
   },
 };
-const AUTH_ENV = { gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], claude: ["ANTHROPIC_API_KEY"], codex: ["OPENAI_API_KEY"] };
+const AUTH_ENV = { gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"] };
+
+// Hardening P1 (lib/billing.mjs): Claude and Codex seats stay on the user's
+// subscription unless the room explicitly allows API billing.
+function billingGuarded(room, seat) {
+  const pid = providerIdOf(room, seat);
+  return (pid === "claude" || pid === "codex") && billingModeOf(room.cfg) === "subscription";
+}
+function childEnvFor(room, seat) {
+  return billingGuarded(room, seat) ? subscriptionEnv(process.env) : process.env;
+}
+const SUBSCRIPTION_CHECK_TTL_MS = 60000;
+const subscriptionChecks = new Map();
+// Ask the very executable, with the very environment and folder a turn would
+// use, how it is signed in. { ok, reason }.
+async function subscriptionVerdict(room, seat, spec) {
+  if (!billingGuarded(room, seat)) return { ok: true, reason: "API billing allowed for this room" };
+  if (!spec || spec.error) return { ok: false, reason: (spec && spec.error) || "command not found" };
+  const pid = providerIdOf(room, seat);
+  const cwd = workDir(room);
+  const key = [pid, spec.cmd, ...spec.pre, cwd].join("\0");
+  const hit = subscriptionChecks.get(key);
+  if (hit && Date.now() - hit.at < SUBSCRIPTION_CHECK_TTL_MS) return hit.verdict;
+  const args = pid === "claude" ? ["auth", "status", "--json"] : ["login", "status"];
+  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env: childEnvFor(room, seat) });
+  const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
+  const verdict = r.timedOut || r.spawnError
+    ? { ok: false, reason: `the ${pid} sign-in check ${r.timedOut ? "timed out" : "could not run"}` }
+    : pid === "claude" ? claudeAuthVerdict(r.code, r.stdout) : codexLoginVerdict(r.code, text);
+  if (verdict.ok) subscriptionChecks.set(key, { at: Date.now(), verdict });
+  else subscriptionChecks.delete(key);
+  return verdict;
+}
+async function requireSubscription(room, seat, spec) {
+  const v = await subscriptionVerdict(room, seat, spec);
+  if (!v.ok) {
+    throw new AdapterError(`${seat} was not started: ${v.reason}. Parley keeps Claude and Codex on your subscription — ` +
+      "sign in with the subscription, or set this room's billing to \"api\" to allow API billing.");
+  }
+}
 
 async function seatHealth(room, seat) {
   const cfg = room.cfg.agents[seat];
@@ -2668,6 +2712,15 @@ async function seatHealth(room, seat) {
   if (conflict) {
     return { ok: false, stage: "config", detail: conflict,
       how: `Open the room settings and make the ${PROVIDERS[pid].label} seat read-only, or switch the room to Work.` };
+  }
+  // P1: Claude and Codex are checked exactly as a turn checks them.
+  if (billingGuarded(room, seat)) {
+    const v = await subscriptionVerdict(room, seat, spec);
+    if (!v.ok) {
+      return { ok: false, stage: "billing", detail: v.reason,
+        how: `${AUTH_HINTS[pid].how} Parley uses only a subscription login here; to allow API billing, set this room's billing to "api".` };
+    }
+    return { ok: true, stage: "ready", detail: spec.via };
   }
   const hint = AUTH_HINTS[pid];
   if (hint) {
@@ -7635,6 +7688,11 @@ const server = http.createServer(async (req, res) => {
       const next = pruneSeats(deepMerge(defaultConfig(seatIds(room)), deepMerge(room.cfg, configPatch)));
       next.timeoutMs = Math.max(10000, Number(next.timeoutMs) || 300000);
       next.mode = next.mode === "work" ? "work" : "talk";
+      // P1: billing is "subscription" unless the room explicitly says "api".
+      if (next.billing !== undefined && !BILLING_MODES.includes(next.billing)) {
+        return json(res, 400, { error: `billing must be one of: ${BILLING_MODES.join(", ")}` });
+      }
+      next.billing = next.billing === "api" ? "api" : "subscription";
       next.hopBudget = normalizeHopBudget(next.hopBudget, -1);
       delete next.maxHops;
       next.pairRounds = Math.min(99, Math.max(0, Number(next.pairRounds) || 0));
