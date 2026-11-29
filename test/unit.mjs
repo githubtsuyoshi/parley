@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { newCapEdges, publicRelayRun, normalizeHopBudget, requireMessageHopBudget, resolveRelaySafetyLimit } from "../lib/budget-policy.mjs";
 import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
-import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict, isBillingVar } from "../lib/billing.mjs";
+import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict, isBillingVar,
+  claudeSettingsVerdict, codexBillingConfigVerdict } from "../lib/billing.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
@@ -277,4 +278,27 @@ test("P1: subscription billing allows only Extra CLI args that cannot change sig
     ["codex", ["--profile", "p"]], ["codex", ["--oss"]], ["codex", ["-p", "p"]],
   ]) assert.ok(billingArgsConflict(p, a), JSON.stringify([p, a]));
   assert.equal(billingArgsConflict("gemini", ["--anything"]), null);
+});
+
+test("P1: Claude settings layers that can change sign-in stop the seat", () => {
+  assert.equal(claudeSettingsVerdict([]).ok, true);
+  assert.equal(claudeSettingsVerdict([{ label: "user", text: null }]).ok, true);
+  assert.equal(claudeSettingsVerdict([{ label: "user", text: '{"permissions":{"allow":["Read"]},"env":{"FOO":"1"}}' }]).ok, true);
+  for (const text of ['{"apiKeyHelper":"x"}', '{"awsAuthRefresh":"x"}', '{"forceLoginMethod":"console"}',
+    '{"env":{"ANTHROPIC_API_KEY":"MARK"}}', '{"env":{"openai_base_url":"MARK"}}', "{ not json", undefined]) {
+    const v = claudeSettingsVerdict([{ label: "project", text }]);
+    assert.equal(v.ok, false, String(text));
+    assert.ok(!/MARK|apiKey.*x/.test(v.reason.replace("apiKeyHelper", "")), v.reason);
+  }
+});
+
+test("P1: Codex config layers with a provider, profile or sign-in option stop the seat", () => {
+  assert.equal(codexBillingConfigVerdict([{ label: "user", text: null }]).ok, true);
+  assert.equal(codexBillingConfigVerdict([{ label: "user", text: 'model = "gpt-5"\n[windows]\nsandbox = "elevated"\n# model_provider = "x"\n' }]).ok, true);
+  for (const text of ['model_provider = "MARK"', '[model_providers.MARK]', 'profile = "MARK"', '[profiles.MARK]',
+    'forced_login_method = "api"', 'chatgpt_base_url = "MARK"', 'env_key = "MARK"', undefined]) {
+    const v = codexBillingConfigVerdict([{ label: "project", text }]);
+    assert.equal(v.ok, false, String(text));
+    assert.ok(!/MARK/.test(v.reason), v.reason);
+  }
 });

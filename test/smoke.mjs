@@ -207,6 +207,7 @@ const argValue = (argv, flag) => {
 const TEST_HOOKS = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "test-hooks.mjs")).href;
 const TEST_CODEX_CONFIG = path.join(ROOT, "codex-home-test", "config.toml");
 const AUTH_LOG = path.join(ROOT, "auth-checks.jsonl");
+const TEST_CLAUDE_CONFIG_DIR = path.join(ROOT, "claude-home-test");
 const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-open", "--port", "0", "--root", ROOT], {
   // low ceilings keep the runaway-guard and abandoned-cycle tests quick
   // Hardening P3: test/test-hooks.mjs makes the fake CLI's version count as
@@ -217,7 +218,8 @@ const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-op
     // children in subscription mode, and a log of every sign-in check.
     ANTHROPIC_API_KEY: "sk-ant-parley-test", ANTHROPIC_AUTH_TOKEN: "parley-test-token",
     OPENAI_API_KEY: "sk-parley-test", CODEX_API_KEY: "parley-test-codex", FAKE_AUTH_LOG: AUTH_LOG,
-    ANTHROPIC_PROFILE: "parley-test-profile", OPENAI_ORG_ID: "org-parley-test" },
+    ANTHROPIC_PROFILE: "parley-test-profile", OPENAI_ORG_ID: "org-parley-test",
+    PARLEY_TEST_CLAUDE_CONFIG_DIR: TEST_CLAUDE_CONFIG_DIR },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -2933,13 +2935,13 @@ async function main() {
   const stopAnswersCli = path.join(ROOT, "causal-stop-pending-answers.mjs");
   fs.writeFileSync(stopAnswersCli, [
     "#!/usr/bin/env node",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
     "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
     "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
       "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
-      "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
       "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(stopAnswersMarker)};`,
     "let raw = '';",
@@ -3610,13 +3612,13 @@ async function main() {
     const cli = path.join(ROOT, `${stem}.mjs`);
     fs.writeFileSync(cli, [
       "#!/usr/bin/env node",
-      "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
       "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
       "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
       "import fs from 'node:fs';",
       "import crypto from 'node:crypto';",
       "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
-      "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
       "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
       `const marker = ${JSON.stringify(marker)};`,
       `const reply = ${JSON.stringify(reply)};`,
@@ -3829,7 +3831,7 @@ async function main() {
   const slowCatchUpFailureCli = path.join(ROOT, "slow-catchup-failure.mjs");
   fs.writeFileSync(slowCatchUpFailureCli, [
     "#!/usr/bin/env node",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
     "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
     "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "process.stdin.resume();",
@@ -3955,13 +3957,13 @@ async function main() {
   const slowReopenCli = path.join(ROOT, "catchup-same-root-reopen.mjs");
   fs.writeFileSync(slowReopenCli, [
     "#!/usr/bin/env node",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
     "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
     "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
       "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
-      "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
       "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(slowReopenMarker)};`,
     "let raw = '';",
@@ -4029,13 +4031,13 @@ async function main() {
   const failedReopenCli = path.join(ROOT, "catchup-same-root-failed.mjs");
   fs.writeFileSync(failedReopenCli, [
     "#!/usr/bin/env node",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
     "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
     "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
       "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
-      "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
       "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(failedReopenMarker)};`,
     "let raw = '';",
@@ -5080,7 +5082,7 @@ async function main() {
   const writeAuthWrapper = (stem, envLines) => {
     const file = path.join(ROOT, `${stem}.mjs`);
     const runs = path.join(ROOT, `${stem}.runs`);
-    fs.writeFileSync(file, envLines + `if (!(process.argv[2] === "auth" || process.argv[2] === "login" || process.argv[2] === "--version")) ` +
+    fs.writeFileSync(file, envLines + `if (!((process.argv.includes("status") && (process.argv.includes("auth") || process.argv.includes("login"))) || process.argv[2] === "--version")) ` +
       `(await import("node:fs")).default.appendFileSync(${JSON.stringify(runs)}, "run\\n");\n` +
       `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
     return { file, runs: () => (fs.existsSync(runs) ? fs.readFileSync(runs, "utf8").split("\n").filter(Boolean).length : 0) };
@@ -5203,6 +5205,95 @@ async function main() {
     stopWrap.runs() === 0 && !d.entries.some((e) => e.author === "claude" && e.text === "STOPSHOULDNOTRUN"),
     JSON.stringify({ runs: stopWrap.runs() }));
 
+  // ⑤ (review r2) Narrowing a seat's permission while its check runs: the
+  // turn must not start with the old permission. Both providers.
+  for (const [seatName, before, after] of [
+    ["claude", { permissionMode: "acceptEdits" }, { permissionMode: "plan" }],
+    ["codex", { sandbox: "danger-full-access" }, { sandbox: "read-only" }],
+  ]) {
+    const w = writeAuthWrapper(`billing-narrow-${seatName}`, `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+    const name = `billingnarrow${seatName}`;
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file, ...before } } });
+    await say(name, `@${seatName} SAY:NARROWSHOULDNOTRUN`);
+    await waitRoom(name, (x) => x.room.busy.includes(seatName), `${seatName}'s sign-in check to start`);
+    await new Promise((r) => setTimeout(r, 400));
+    const narrowed = await cfg(name, { agents: { [seatName]: after } });
+    d = await idle(name, 30000);
+    ok(`P1: narrowing ${seatName}'s permission during its sign-in check launches nothing`,
+      narrowed.status === 200 && w.runs() === 0 &&
+      d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /changed\s+while its sign-in was being checked/.test(e.text || "")),
+      JSON.stringify({ cfg: narrowed.status, runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
+  // ⑥ (review r2) Settings layers that can bring back a key or switch the
+  // provider stop the seat; so does a layer that cannot be read.
+  const layerRoom = async (name, seatName) => {
+    const w = writeAuthWrapper(`billing-layer-${name}`, "");
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file } } });
+    return { w, ws: (await room(name)).room.workspace };
+  };
+  const expectRefused = async (label, name, seatName, w) => {
+    await say(name, `@${seatName} SAY:LAYERSHOULDNOTRUN`);
+    d = await idle(name);
+    ok(`P1: ${label} — refused before any model call`,
+      w.runs() === 0 && d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+        /cannot confirm subscription billing/.test(e.text || "")),
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    const doc = await api("GET", `/api/doctor?room=${name}`);
+    ok(`P1: ${label} — the health check says so`, doc.data.seats[seatName].stage === "billing",
+      JSON.stringify(doc.data.seats[seatName]));
+  };
+  for (const [label, seatName, rel, text] of [
+    ["a project .claude/settings.json with apiKeyHelper", "claude", [".claude", "settings.json"], '{ "apiKeyHelper": "/bin/echo PARLEY-HELPER-MARK" }'],
+    ["a project .claude/settings.local.json that sets an API key", "claude", [".claude", "settings.local.json"], '{ "env": { "ANTHROPIC_API_KEY": "PARLEY-KEY-MARK" } }'],
+    ["a project .claude/settings.json that is not valid JSON", "claude", [".claude", "settings.json"], "{ not json"],
+    ["a project .codex/config.toml with a model provider", "codex", [".codex", "config.toml"], 'model_provider = "parley-mark-provider"\n'],
+  ]) {
+    const name = `billinglayer${seatName}${label.length}`;
+    const { w, ws } = await layerRoom(name, seatName);
+    fs.mkdirSync(path.join(ws, rel[0]), { recursive: true });
+    fs.writeFileSync(path.join(ws, ...rel), text);
+    await expectRefused(label, name, seatName, w);
+    const roomLog = fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8");
+    ok(`P1: ${label} — no setting value reaches the transcript`, !/MARK/.test(roomLog));
+  }
+  {
+    const name = "billinglayerunreadable";
+    const { w, ws } = await layerRoom(name, "claude");
+    fs.mkdirSync(path.join(ws, ".claude", "settings.json"), { recursive: true }); // a folder: cannot be read as a file
+    await expectRefused("an unreadable Claude settings layer", name, "claude", w);
+  }
+  {
+    const name = "billinglayeruserclaude";
+    const { w } = await layerRoom(name, "claude");
+    fs.mkdirSync(TEST_CLAUDE_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(path.join(TEST_CLAUDE_CONFIG_DIR, "settings.json"), '{ "forceLoginMethod": "console" }');
+    await expectRefused("a user Claude settings.json forcing a console (API) login", name, "claude", w);
+    fs.rmSync(path.join(TEST_CLAUDE_CONFIG_DIR, "settings.json"), { force: true });
+    await say(name, "@claude SAY:LAYEROKNOW");
+    d = await idle(name);
+    ok("P1: once that user setting is gone, the seat runs again", w.runs() === 1 && lastAgent(d, "claude").text === "LAYEROKNOW");
+  }
+  {
+    const name = "billinglayerusercodex";
+    const { w } = await layerRoom(name, "codex");
+    fs.mkdirSync(path.dirname(TEST_CODEX_CONFIG), { recursive: true });
+    fs.writeFileSync(TEST_CODEX_CONFIG, 'profile = "parley-mark"\n');
+    await expectRefused("a user Codex config selecting a profile", name, "codex", w);
+    fs.rmSync(TEST_CODEX_CONFIG, { force: true });
+  }
+  {
+    const pinned = fs.existsSync(AUTH_LOG + ".argv") ? fs.readFileSync(AUTH_LOG + ".argv", "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    ok("P1: Codex's sign-in check runs with the same provider pin as its turns",
+      pinned.some((a) => a.join(" ") === '-c model_provider="openai" login status'), JSON.stringify(pinned.slice(-3)));
+  }
+
   // An explicit API-billing room passes keys through and skips the check.
   const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
   await api("POST", "/api/rooms", { name: "billingapi" });
@@ -5224,13 +5315,13 @@ async function main() {
   const FINDING = "R001: the parser drops the last line of the input. Please fix it.";
   fs.writeFileSync(contReviewer, [
     "#!/usr/bin/env node",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
     "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
     // An unverified version: Talk resume stays off, exactly as in production.
     "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.1-unverified'); process.exit(0); }",
-    "if (process.argv[2] === 'login' && process.argv[3] === 'status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
     `const LOG = ${JSON.stringify(contLog)};`,
     `const FINDING = ${JSON.stringify(FINDING)};`,
     "const argv = process.argv.slice(2);",

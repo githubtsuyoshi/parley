@@ -96,7 +96,14 @@ if (argv.length === 1 && argv[0] === "--version") {
 // is recorded in FAKE_AUTH_LOG (cwd and which billing variables it could see).
 const visibleBillingVars = () => Object.keys(process.env).filter((k) =>
   /^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_USE_)/i.test(k) || /^(CODEX_API_KEY|AWS_BEARER_TOKEN_BEDROCK)$/i.test(k)).sort();
-const authCheck = (argv[0] === "auth" && argv[1] === "status") ? "claude" : (argv[0] === "login" && argv[1] === "status") ? "codex" : null;
+// Leading `-c key=value` pairs (Parley pins the Codex provider) are skipped.
+let authAt = 0;
+while (argv[authAt] === "-c" && authAt + 1 < argv.length) authAt += 2;
+const authCheck = (argv[authAt] === "auth" && argv[authAt + 1] === "status") ? "claude"
+  : (argv[authAt] === "login" && argv[authAt + 1] === "status") ? "codex" : null;
+if (authCheck && process.env.FAKE_AUTH_LOG) {
+  fs.appendFileSync(process.env.FAKE_AUTH_LOG + ".argv", JSON.stringify(argv) + "\n");
+}
 if (authCheck) {
   if (process.env.FAKE_AUTH_LOG) {
     fs.appendFileSync(process.env.FAKE_AUTH_LOG, JSON.stringify({ check: authCheck, cwd: process.cwd(), keys: visibleBillingVars() }) + "\n");

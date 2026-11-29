@@ -26,7 +26,8 @@ import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
-import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict } from "./lib/billing.mjs";
+import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict,
+  claudeSettingsVerdict, codexBillingConfigVerdict } from "./lib/billing.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Keep the browser and backend on the same build. Previously the server read
@@ -1660,7 +1661,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   const args = inputDir ? ["--add-dir", inputDir] : [];
   // P1: with subscription billing, pin the built-in OpenAI provider so no
   // config profile can route the turn to an API-key provider.
-  if (billingGuarded(room, seat)) args.push("-c", 'model_provider="openai"');
+  if (billingGuarded(room, seat)) args.push(...CODEX_PROVIDER_PIN);
   // P3: Talk pins approvals (and, on resume, the sandbox) as global options.
   if (talkRoom) args.push(...CODEX_TALK_PINS);
   if (talkRoom && sess) args.push("-c", 'sandbox_mode="read-only"');
@@ -2670,6 +2671,43 @@ function billingGuarded(room, seat) {
 function childEnvFor(room, seat) {
   return billingGuarded(room, seat) ? subscriptionEnv(process.env) : process.env;
 }
+// The settings layers each CLI reads (P1 review r2). Labels are generic so no
+// path reaches the transcript. Test suites redirect the user and managed
+// layers through test/test-hooks.mjs.
+function readLayer(file) {
+  try { return fs.readFileSync(file, "utf8"); }
+  catch (e) { return e && (e.code === "ENOENT" || e.code === "ENOTDIR") ? null : undefined; }
+}
+function foldersUp(dir) {
+  const out = [];
+  let cur = path.resolve(dir);
+  for (;;) { out.push(cur); const up = path.dirname(cur); if (up === cur) break; cur = up; }
+  return out;
+}
+function claudeSettingsLayers(cwd) {
+  const userDir = (TEST_HOOKS && TEST_HOOKS.claudeConfigDir) || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  const managed = (TEST_HOOKS && TEST_HOOKS.claudeManagedSettings) || (
+    process.platform === "win32" ? path.join(process.env.ProgramData || "C:\\ProgramData", "ClaudeCode", "managed-settings.json")
+      : process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json"
+        : "/etc/claude-code/managed-settings.json");
+  const files = [{ label: "user", text: readLayer(path.join(userDir, "settings.json")) },
+    { label: "managed policy", text: readLayer(managed) }];
+  for (const dir of foldersUp(cwd)) {
+    for (const name of ["settings.json", "settings.local.json"]) {
+      files.push({ label: "project", text: readLayer(path.join(dir, ".claude", name)) });
+    }
+  }
+  return files;
+}
+function codexConfigLayers(cwd) {
+  const files = [{ label: "user", text: readCodexConfig() }];
+  for (const dir of foldersUp(cwd)) files.push({ label: "project", text: readLayer(path.join(dir, ".codex", "config.toml")) });
+  return files;
+}
+// With subscription billing Codex is pinned to the built-in OpenAI provider,
+// for the sign-in check and the turn alike.
+const CODEX_PROVIDER_PIN = ["-c", 'model_provider="openai"'];
+
 // Ask the very executable, with the very environment and folder a turn would
 // use, how it is signed in. { ok, reason }. Never cached: a login can change
 // between turns, and an old success must not launch a new one.
@@ -2682,7 +2720,12 @@ async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, sea
   const argsConflict = billingArgsConflict(pid, room.cfg.agents[seat].extraArgs);
   if (argsConflict) return { ok: false, reason: argsConflict };
   const cwd = workDir(room);
-  const args = pid === "claude" ? ["auth", "status", "--json"] : ["login", "status"];
+  // Settings files can bring back a key or switch the provider; launch only
+  // under a configuration with none of that, and only if it can be read.
+  const layers = pid === "claude" ? claudeSettingsVerdict(claudeSettingsLayers(cwd))
+    : codexBillingConfigVerdict(codexConfigLayers(cwd));
+  if (!layers.ok) return { ok: false, reason: `${layers.reason}; Parley cannot confirm subscription billing` };
+  const args = pid === "claude" ? ["auth", "status", "--json"] : [...CODEX_PROVIDER_PIN, "login", "status"];
   const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env });
   const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
   // A launch failure stays as actionable as on a turn: name the OS error.
@@ -2694,10 +2737,12 @@ async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, sea
 }
 // The launch conditions a check vouches for. A turn launches only if they are
 // still exactly these when the CLI is spawned.
+// Everything a turn's argv and environment are built from: the room's
+// billing, mode and folder, the seat's whole configuration (permission mode,
+// sandbox, model, args, command ...) and the seat's settings generation.
 function launchSnapshot(room, seat) {
-  const cfg = room.cfg.agents[seat];
-  return JSON.stringify({ billing: billingModeOf(room.cfg), command: cfg.command || null,
-    extraArgs: cfg.extraArgs || [], cwd: workDir(room), mode: room.cfg.mode });
+  return JSON.stringify({ billing: billingModeOf(room.cfg), mode: room.cfg.mode, cwd: workDir(room),
+    seat: room.cfg.agents[seat], epoch: seatEpoch(room, seat) });
 }
 // Checks the sign-in and returns { env, snapshot } for the launch. Call
 // assertLaunchUnchanged(room, seat, launch) right before spawning.

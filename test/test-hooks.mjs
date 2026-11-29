@@ -5,6 +5,7 @@
 // Hardening P3: the fake CLI's version counts as verified for Talk resume
 // (on this OS), and the Codex config file is one the suite controls
 // (PARLEY_TEST_CODEX_CONFIG, default: a path that does not exist).
+// Hardening P1: likewise the Claude user and managed settings layers.
 import os from "node:os";
 import path from "node:path";
 
@@ -12,4 +13,9 @@ globalThis.__parleyTestHooks = Object.freeze({
   codexTalkResumeVerified: Object.freeze([`0.0.0-fake@${process.platform}`]),
   codexConfigFile: process.env.PARLEY_TEST_CODEX_CONFIG ||
     path.join(os.tmpdir(), `parley-test-no-codex-config-${process.pid}`, "config.toml"),
+  // Hardening P1: the user and managed Claude settings layers the suite
+  // controls (PARLEY_TEST_CLAUDE_CONFIG_DIR; default: folders that do not exist).
+  claudeConfigDir: process.env.PARLEY_TEST_CLAUDE_CONFIG_DIR ||
+    path.join(os.tmpdir(), `parley-test-no-claude-config-${process.pid}`),
+  claudeManagedSettings: path.join(os.tmpdir(), `parley-test-no-claude-managed-${process.pid}`, "managed-settings.json"),
 });
