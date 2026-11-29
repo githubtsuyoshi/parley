@@ -5069,7 +5069,7 @@ async function main() {
   const subWorkspace = (await room("billingsub")).room.workspace;
   ok("P1: each seat's sign-in is checked with the turn's environment and folder",
     ["claude", "codex"].every((c) => subChecks.some((x) => x.check === c && x.keys.length === 0 &&
-      path.resolve(x.cwd) === path.resolve(subWorkspace))), JSON.stringify(subChecks.slice(-4)));
+      fs.realpathSync(x.cwd) === fs.realpathSync(subWorkspace))), JSON.stringify(subChecks.slice(-4))); // realpath: macOS /var → /private/var
   ok("P1: billing accepts only subscription or api",
     (await cfg("billingsub", { billing: "free" })).status === 400);
 
