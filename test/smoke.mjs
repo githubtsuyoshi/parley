@@ -208,6 +208,13 @@ const TEST_HOOKS = pathToFileURL(path.join(path.dirname(fileURLToPath(import.met
 const TEST_CODEX_CONFIG = path.join(ROOT, "codex-home-test", "config.toml");
 const AUTH_LOG = path.join(ROOT, "auth-checks.jsonl");
 const TEST_CLAUDE_CONFIG_DIR = path.join(ROOT, "claude-home-test");
+// Hardening P1: every turn first checks its sign-in. Tests that change
+// settings "while a seat is answering" wait for that check to finish first.
+const signInChecks = () => (fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0);
+const afterSignInCheck = async (before) => {
+  for (let i = 0; i < 200 && signInChecks() <= before; i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 800));
+};
 const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-open", "--port", "0", "--root", ROOT], {
   // low ceilings keep the runaway-guard and abandoned-cycle tests quick
   // Hardening P3: test/test-hooks.mjs makes the fake CLI's version count as
@@ -7432,8 +7439,10 @@ async function main() {
   await api("POST", "/api/rooms", { name: "configrace" });
   await useFakes("configrace");
   await cfg("configrace", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
-  await say("configrace", "@codex SLEEP:1500 ARGJSON");
+  const raceChecks = signInChecks();
+  await say("configrace", "@codex SLEEP:3000 ARGJSON");
   await waitRoom("configrace", (x) => x.room.busy.includes("codex"), "codex to become busy");
+  await afterSignInCheck(raceChecks); // P1: change settings while the process itself runs
   const busySandbox = await cfg("configrace", {
     agents: { codex: { sandbox: "danger-full-access" } },
   });
