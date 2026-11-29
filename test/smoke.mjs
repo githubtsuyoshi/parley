@@ -5065,11 +5065,13 @@ async function main() {
   d = await idle("billingsub");
   ok("P1: a Codex turn sees no API key or billing variable", lastAgent(d, "codex").text === "ENVKEYS []",
     lastAgent(d, "codex").text);
+  // realpath: macOS /var → /private/var; other rooms' folders may be gone.
+  const realOrSelf = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
   const subChecks = authChecks();
   const subWorkspace = (await room("billingsub")).room.workspace;
   ok("P1: each seat's sign-in is checked with the turn's environment and folder",
     ["claude", "codex"].every((c) => subChecks.some((x) => x.check === c && x.keys.length === 0 &&
-      fs.realpathSync(x.cwd) === fs.realpathSync(subWorkspace))), JSON.stringify(subChecks.slice(-4))); // realpath: macOS /var → /private/var
+      realOrSelf(x.cwd) === realOrSelf(subWorkspace))), JSON.stringify(subChecks.slice(-4)));
   ok("P1: billing accepts only subscription or api",
     (await cfg("billingsub", { billing: "free" })).status === 400);
 
