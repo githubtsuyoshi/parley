@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { newCapEdges, publicRelayRun, normalizeHopBudget, requireMessageHopBudget, resolveRelaySafetyLimit } from "../lib/budget-policy.mjs";
 import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
-import { DEFAULT_VERIFIED, parseVerifiedList, acceptsAnyVersion, parseCodexVersion, talkResumeVerified } from "../lib/codex-talk-resume.mjs";
+import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
   const room = { generation: 1, entries: [], state: { agents: { a: { cursor: 0 }, b: { cursor: 0 } } } };
@@ -165,25 +165,17 @@ test("claude auth: an older CLI or a missing binary is unknown, not logged out",
 
 // Hardening P3: which Codex CLI versions may resume a session in a Talk room.
 test("P3: only the verified Codex CLI version and OS may resume in Talk", () => {
-  const list = parseVerifiedList(undefined);
-  assert.deepEqual(list, DEFAULT_VERIFIED);
-  assert.deepEqual(list, ["0.171.0@win32"]);
-  assert.equal(talkResumeVerified("0.171.0", "win32", list), true);
-  assert.equal(talkResumeVerified("0.171.0", "linux", list), false);
-  assert.equal(talkResumeVerified("0.171.0", "darwin", list), false);
-  assert.equal(talkResumeVerified("0.172.0", "win32", list), false);
-  assert.equal(talkResumeVerified("0.170.9", "win32", list), false);
-  assert.equal(talkResumeVerified(null, "win32", list), false);
-  assert.equal(acceptsAnyVersion(list), false);
-});
-
-test("P3: the verified list can be replaced, and only '*' accepts any version", () => {
-  assert.deepEqual(parseVerifiedList(" 0.171.0@win32 , 0.180.0@linux ,"), ["0.171.0@win32", "0.180.0@linux"]);
-  assert.deepEqual(parseVerifiedList(""), []);
-  assert.equal(talkResumeVerified("0.171.0", "win32", parseVerifiedList("")), false);
-  assert.equal(acceptsAnyVersion(parseVerifiedList("*")), true);
-  assert.equal(talkResumeVerified(null, "win32", ["*"]), true);
-  assert.equal(acceptsAnyVersion(["0.171.0@win32"]), false);
+  assert.deepEqual([...VERIFIED_CODEX_TALK_RESUME], ["0.171.0@win32"]);
+  assert.ok(Object.isFrozen(VERIFIED_CODEX_TALK_RESUME));
+  assert.equal(talkResumeVerified("0.171.0", "win32"), true);
+  assert.equal(talkResumeVerified("0.171.0", "linux"), false);
+  assert.equal(talkResumeVerified("0.171.0", "darwin"), false);
+  assert.equal(talkResumeVerified("0.172.0", "win32"), false);
+  assert.equal(talkResumeVerified("0.170.9", "win32"), false);
+  assert.equal(talkResumeVerified(null, "win32"), false);
+  assert.equal(talkResumeVerified("0.171.0", "win32", []), false);
+  assert.equal(talkResumeVerified(null, "win32", ["*"]), false);
+  assert.equal(talkResumeVerified("*", "win32", ["*"]), false);
 });
 
 test("P3: codex --version output is parsed strictly", () => {
@@ -196,4 +188,23 @@ test("P3: codex --version output is parsed strictly", () => {
   assert.equal(parseCodexVersion(0, "codex-cli 0.171\n"), null);
   assert.equal(parseCodexVersion(0, ""), null);
   assert.equal(parseCodexVersion(0, undefined), null);
+});
+
+test("P3: only a Codex config without sandbox/approval/profile/Windows settings counts as verified", () => {
+  assert.equal(codexConfigVerdict(null).ok, true);              // no config.toml: defaults
+  assert.equal(codexConfigVerdict(undefined).ok, false);        // unreadable
+  assert.equal(codexConfigVerdict("").ok, true);
+  assert.equal(codexConfigVerdict('model = "gpt-5"\n# sandbox_mode = "x" (comment)\n').ok, true);
+  for (const risky of [
+    'sandbox_mode = "workspace-write"',
+    'approval_policy = "on-request"',
+    'profile = "writer"',
+    '[profiles.writer]',
+    '[sandbox_workspace_write]',
+    'writable_roots = ["C:/x"]',
+    '[windows]',
+    'sandbox = "elevated"',
+    'network_access = true',
+    '[features]\nwindows_sandbox = true',
+  ]) assert.equal(codexConfigVerdict(risky).ok, false, risky);
 });

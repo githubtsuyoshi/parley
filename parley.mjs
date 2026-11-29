@@ -23,7 +23,7 @@ import { normalizeHopBudget, requireRoomHopBudget, requireMessageHopBudget,
   snapshotAccounting, newCapEdges } from "./lib/budget-policy.mjs";
 import { createCausalCoordinator as coordinateCausal } from "./lib/causal-coordinator.mjs";
 import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
-import { parseVerifiedList, acceptsAnyVersion, parseCodexVersion, talkResumeVerified } from "./lib/codex-talk-resume.mjs";
+import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
 
@@ -684,11 +684,23 @@ function claudeTalkConflict(cfg) {
 // approvals, switch profile or config, or add writable roots are conflicts —
 // refused on save, at launch and by the health check, as for Claude (P2).
 //
-// The verified list lives in lib/codex-talk-resume.mjs (Codex CLI 0.171.0 on
-// Windows 10, checked with verify_codex_talk_resume.py on 2026-11-29).
-// PARLEY_CODEX_TALK_RESUME_VERIFIED replaces it, for the test suite and for
-// re-verification; its "*" (tests only) accepts any CLI without probing it.
-const CODEX_TALK_RESUME_VERIFIED = parseVerifiedList(process.env.PARLEY_CODEX_TALK_RESUME_VERIFIED);
+// The verified list and the other conditions live in lib/codex-talk-resume.mjs
+// (Codex CLI 0.171.0 on Windows 10, default config, checked with
+// verify_codex_talk_resume.py on 2026-11-29). There is no environment
+// override: only the test suites, which start Parley with
+// `node --import test/test-hooks.mjs`, can substitute the list and the
+// config file, through globalThis.__parleyTestHooks.
+const TEST_HOOKS = globalThis.__parleyTestHooks || null;
+const CODEX_TALK_RESUME_VERIFIED = (TEST_HOOKS && TEST_HOOKS.codexTalkResumeVerified) || VERIFIED_CODEX_TALK_RESUME;
+function codexConfigFile() {
+  if (TEST_HOOKS && TEST_HOOKS.codexConfigFile) return TEST_HOOKS.codexConfigFile;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return path.join(home, "config.toml");
+}
+function readCodexConfig() {
+  try { return fs.readFileSync(codexConfigFile(), "utf8"); }
+  catch (e) { return e && e.code === "ENOENT" ? null : undefined; }
+}
 const CODEX_TALK_PINS = ["-c", 'approval_policy="never"'];
 const codexVersionCache = new Map();
 async function codexCliVersion(spec) {
@@ -702,25 +714,31 @@ async function codexCliVersion(spec) {
   codexVersionCache.set(key, version);
   return version;
 }
-async function codexTalkResumeVerified(spec) {
-  if (acceptsAnyVersion(CODEX_TALK_RESUME_VERIFIED)) return true;
-  return talkResumeVerified(await codexCliVersion(spec), process.platform, CODEX_TALK_RESUME_VERIFIED);
+// { ok, why } -- may this Talk turn resume? `why` names the first failed condition.
+async function codexTalkResumeVerdict(spec, cfg, inputDir) {
+  if ((cfg.extraArgs || []).length) return { ok: false, key: "extra-args", why: "the seat has Extra CLI args" };
+  if (inputDir) return { ok: false, key: "attachment", why: "this turn carries attachments (--add-dir)" };
+  const version = await codexCliVersion(spec);
+  if (!talkResumeVerified(version, process.platform, CODEX_TALK_RESUME_VERIFIED)) {
+    return { ok: false, key: `version:${version || "unknown"}`,
+      why: `resuming read-only is not verified for Codex CLI ${version || "(unknown version)"} on ${process.platform}` };
+  }
+  const config = codexConfigVerdict(readCodexConfig());
+  if (!config.ok) return { ok: false, key: "config", why: `the Codex config is not the verified setup (${config.reason})` };
+  return { ok: true, key: "ok", why: "" };
 }
-const CODEX_TALK_BLOCKED_FLAGS = [
-  "--sandbox", "-s", "--config", "-c", "--profile", "-p", "--full-auto",
-  "--ask-for-approval", "-a", "--add-dir", "--cd", "-C", "--yolo",
-];
 function codexTalkConflict(cfg) {
   const sandbox = (cfg && cfg.sandbox) || "read-only";
   if (sandbox !== "read-only") {
     return `sandbox "${sandbox}" is not allowed in a Talk room — Talk is read-only. ` +
       "Set the Codex seat's sandbox to read-only, or switch the room to Work";
   }
-  for (const raw of ((cfg && cfg.extraArgs) || []).map((v) => String(v))) {
-    const name = raw.startsWith("--") ? raw.split("=", 1)[0] : raw.slice(0, 2);
-    if (CODEX_TALK_BLOCKED_FLAGS.includes(name) && (raw.startsWith("--") || raw.length >= 2)) {
-      return `${name} in Extra CLI args is not allowed in a Talk room — it can change Codex's sandbox, approvals or configuration`;
-    }
+  // Allowlist: none. Any extra flag could change the sandbox, approvals or
+  // configuration of a launch that was verified without one.
+  const extra = ((cfg && cfg.extraArgs) || []).map((v) => String(v));
+  if (extra.length) {
+    return `Extra CLI args (${extra.slice(0, 3).join(" ")}${extra.length > 3 ? " …" : ""}) are not allowed in a Talk room — ` +
+      "Talk runs Codex only with the verified read-only launch; clear them, or switch the room to Work";
   }
   return null;
 }
@@ -1587,29 +1605,24 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
   }
   // P3: in Talk, resume only a "talk-ro" session with an explicit id, and only
-  // on a CLI/OS where a resumed read-only turn was verified to be denied writes.
+  // under the verified conditions (version, OS, config, launch shape).
   const saved = room.state.agents[seat];
   const spec = resolveCommand(cfg.command);
-  const talkResumeOk = talkRoom ? await codexTalkResumeVerified(spec) : false;
+  const verdict = talkRoom ? await codexTalkResumeVerdict(spec, cfg, inputDir) : { ok: false, key: "work" };
   let sess = saved.sessionRef;
-  if (talkRoom && !talkResumeOk) {
-    // Say once per seat and CLI version that Talk will not resume this Codex.
-    const version = (await codexCliVersion(spec)) || "unknown";
-    if (saved.talkResumeUnverified !== version) {
-      saved.talkResumeUnverified = version;
+  if (talkRoom && sess && (saved.sessionOrigin !== "talk-ro" || sess === "--last")) sess = null;
+  if (talkRoom && !verdict.ok) {
+    const dropping = !!sess;
+    sess = null;
+    // Say it once per seat and reason, and whenever it costs a live session.
+    if (dropping || saved.talkResumeUnverified !== verdict.key) {
+      saved.talkResumeUnverified = verdict.key;
       saveState(room);
       appendEntry(room, {
         kind: "system", author: "system",
-        text: `ℹ ${seat} will start a new conversation on every Talk turn: resuming read-only is not verified for Codex CLI ${version} on ${process.platform}.`,
-        meta: { agent: seat, notice: "codex-talk-unverified" },
+        text: `ℹ ${seat} starts a new conversation in Talk: ${verdict.why}, so it cannot be resumed read-only.`,
+        meta: { agent: seat, notice: "codex-talk-unverified", reason: verdict.key },
       });
-    }
-  }
-  if (talkRoom && sess) {
-    if (saved.sessionOrigin !== "talk-ro" || sess === "--last") sess = null;
-    else if (!talkResumeOk) {
-      sess = null;
-      noteCodexTalkFresh(room, seat, "resuming read-only is not verified for this Codex CLI version");
     }
   }
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
@@ -1698,7 +1711,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   // P3: a Talk session is kept only with an explicit thread id and only where
   // resuming it read-only is verified; otherwise the next Talk turn is fresh.
   if (talkRoom) {
-    if (startedThread && startedThread !== "--last" && talkResumeOk) {
+    if (startedThread && startedThread !== "--last" && verdict.ok) {
       return { text: text || "", emptyReply: !text, sessionRef: startedThread, sessionOrigin: "talk-ro", sentinelThread: false, usage };
     }
     return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
@@ -7778,7 +7791,7 @@ const server = http.createServer(async (req, res) => {
           kind: "system", author: "system",
           text: room.cfg.mode === "work"
             ? `🔨 Switched to work mode — agents may now write files in the workspace and run commands${fresh}.`
-            : `💬 Switched to talk mode — conservative room defaults apply; explicit seat permission overrides, if configured, remain active${fresh}.`,
+            : `💬 Switched to talk mode — read-only: Claude runs under Plan and Codex in a read-only sandbox${fresh}.`,
         });
       } else {
         for (const id of sandboxChangedSeats) {

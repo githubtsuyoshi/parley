@@ -203,12 +203,15 @@ const argValue = (argv, flag) => {
 
 // ---------------------------------------------------------------- boot
 
-const server = spawn(process.execPath, [SERVER, "--no-open", "--port", "0", "--root", ROOT], {
+// Hardening P3: the suite starts Parley with its test-only hooks preloaded.
+const TEST_HOOKS = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "test-hooks.mjs")).href;
+const TEST_CODEX_CONFIG = path.join(ROOT, "codex-home-test", "config.toml");
+const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-open", "--port", "0", "--root", ROOT], {
   // low ceilings keep the runaway-guard and abandoned-cycle tests quick
-  // Hardening P3: the fake CLI's version counts as verified for Talk resume,
-  // so the suite exercises resumed read-only Talk turns.
+  // Hardening P3: test/test-hooks.mjs makes the fake CLI's version count as
+  // verified for Talk resume, so the suite exercises resumed Talk turns.
   env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500",
-    PARLEY_CODEX_TALK_RESUME_VERIFIED: "*" },
+    PARLEY_TEST_CODEX_CONFIG: TEST_CODEX_CONFIG },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -2153,7 +2156,9 @@ async function main() {
 
   await api("POST", "/api/rooms", { name: "image-argv" });
   await useFakes("image-argv");
-  await cfg("image-argv", { maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  // Hardening P3: Talk never resumes a turn with attachments, so the resume
+  // argv shape is checked in Work.
+  await cfg("image-argv", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
   const imageArgMessage = () => api("POST", "/api/message", {
     room: "image-argv", text: "@codex ARGJSON", target: "auto",
     images: [{ name: "argv.png", mime: "image/png", data: pngBase64 }],
@@ -2308,7 +2313,9 @@ async function main() {
 
   await api("POST", "/api/rooms", { name: "file-argv" });
   await useFakes("file-argv");
-  await cfg("file-argv", { maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  // Hardening P3: Talk never resumes a turn with attachments, so the resume
+  // argv shape is checked in Work.
+  await cfg("file-argv", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
   const fileArgMessage = () => api("POST", "/api/message", {
     room: "file-argv", text: "@codex ARGJSON", target: "auto",
     files: [{ name: "argv.diff", mime: "text/x-diff", data: diffBase64 }],
@@ -2922,6 +2929,7 @@ async function main() {
     "#!/usr/bin/env node",
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
     `const marker = ${JSON.stringify(stopAnswersMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -3593,6 +3601,7 @@ async function main() {
       "#!/usr/bin/env node",
       "import fs from 'node:fs';",
       "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
       `const marker = ${JSON.stringify(marker)};`,
       `const reply = ${JSON.stringify(reply)};`,
       "let raw = '';",
@@ -3929,6 +3938,7 @@ async function main() {
     "#!/usr/bin/env node",
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
     `const marker = ${JSON.stringify(slowReopenMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -3997,6 +4007,7 @@ async function main() {
     "#!/usr/bin/env node",
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
     `const marker = ${JSON.stringify(failedReopenMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -4841,6 +4852,7 @@ async function main() {
     ["Extra CLI --add-dir", { extraArgs: ["--add-dir", ROOT] }],
     ["Extra CLI --full-auto", { extraArgs: ["--full-auto"] }],
     ["Extra CLI -a", { extraArgs: ["-a", "never"] }],
+    ["any Extra CLI arg (allowlist: none)", { extraArgs: ["--oss"] }],
   ]) {
     const refused = await cfg("codextalk", { mode: "talk", agents: { codex } });
     ok(`P3: a Talk room refuses Codex ${label}`, refused.status === 400 &&
@@ -4883,8 +4895,84 @@ async function main() {
   ok("P3: after a Talk turn without a thread id the next Talk turn is fresh, not --last",
     freshReadOnly(afterNoThread) && !afterNoThread.includes("--last"), JSON.stringify(afterNoThread));
 
-  // The version gate itself (which CLI versions may resume in Talk) is covered
-  // by test/unit.mjs; this suite runs with PARLEY_CODEX_TALK_RESUME_VERIFIED="*".
+  // The resume gate end to end. test/test-hooks.mjs verifies only the fake
+  // CLI's own version (codex-cli 0.0.0-fake on this OS); a CLI reporting any
+  // other version, or none, must start fresh on every Talk turn, never pass
+  // `resume`, and say why once.
+  const noResume = (entries) => entries.filter((e) => e.kind === "agent" && e.author === "codex")
+    .every((e) => !argvFrom(e).includes("resume"));
+  const gateNotices = (entries, reason) => entries.filter((e) => e.meta && e.meta.notice === "codex-talk-unverified" &&
+    (!reason || e.meta.reason === reason)).length;
+  for (const [label, body, reason] of [
+    ["an unverified Codex version", `process.env.FAKE_CODEX_VERSION = "codex-cli 9.9.9";\n`, "version:9.9.9"],
+    ["a failed version probe", `if (process.argv[2] === "--version") process.exit(1);\n`, "version:unknown"],
+  ]) {
+    const name = `codexgate${reason.replace(/[^a-z0-9]/gi, "")}`;
+    const cli = path.join(ROOT, `${name}.mjs`);
+    fs.writeFileSync(cli, body + `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false, command: cli } } });
+    await say(name, "@codex ARGJSON");
+    d = await idle(name);
+    const first = argvFrom(lastAgent(d, "codex"));
+    await say(name, "@codex ARGJSON");
+    d = await idle(name);
+    const second = argvFrom(lastAgent(d, "codex"));
+    ok(`P3: with ${label}, both Talk turns start fresh read-only`,
+      freshReadOnly(first) && freshReadOnly(second), JSON.stringify({ first, second }));
+    ok(`P3: with ${label}, resume is never passed`, noResume(d.entries));
+    ok(`P3: with ${label}, the room is told once why`, gateNotices(d.entries, reason) === 1,
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+
+  // A Codex config with sandbox/approval/profile/Windows settings is not the
+  // verified setup: Talk starts fresh while it is there and resumes again
+  // after it is gone.
+  await api("POST", "/api/rooms", { name: "codexgateconfig" });
+  await useFakes("codexgateconfig");
+  await cfg("codexgateconfig", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  fs.mkdirSync(path.dirname(TEST_CODEX_CONFIG), { recursive: true });
+  fs.writeFileSync(TEST_CODEX_CONFIG, '[windows]\nsandbox = "elevated"\n');
+  await say("codexgateconfig", "@codex ARGJSON");
+  await idle("codexgateconfig");
+  await say("codexgateconfig", "@codex ARGJSON");
+  d = await idle("codexgateconfig");
+  ok("P3: with a Windows sandbox setting in config.toml, Talk does not resume",
+    noResume(d.entries) && freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+  ok("P3: …and the room is told once why", gateNotices(d.entries, "config") === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  fs.rmSync(TEST_CODEX_CONFIG, { force: true });
+  await say("codexgateconfig", "@codex ARGJSON");
+  await idle("codexgateconfig");
+  await say("codexgateconfig", "@codex ARGJSON");
+  d = await idle("codexgateconfig");
+  ok("P3: once that setting is gone, Talk resumes read-only again",
+    resumedReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+
+  // A turn with attachments adds --add-dir, which the real-CLI check did not
+  // cover: it starts fresh, and its session is not kept either.
+  await api("POST", "/api/rooms", { name: "codexgateattach" });
+  await useFakes("codexgateattach");
+  await cfg("codexgateattach", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexgateattach", "@codex ARGJSON");
+  await idle("codexgateattach");
+  await api("POST", "/api/message", { room: "codexgateattach", text: "@codex ARGJSON", target: "auto",
+    files: [{ name: "note.txt", mime: "text/plain", data: Buffer.from("attached").toString("base64") }] });
+  d = await idle("codexgateattach", 30000);
+  const attachArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P3: a Talk turn with attachments starts fresh read-only (with --add-dir), not resumed",
+    freshReadOnly(attachArgv) && attachArgv.includes("--add-dir"), JSON.stringify(attachArgv));
+  await say("codexgateattach", "@codex ARGJSON");
+  d = await idle("codexgateattach");
+  ok("P3: …and the next Talk turn does not resume the attachment turn's session",
+    freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+  ok("P3: …and the room is told why", gateNotices(d.entries, "attachment") >= 1);
+
+  // Work→Talk: the existing mode-switch notice names the Codex seat.
+  ok("P3: the Work→Talk switch notice says Codex starts a fresh session",
+    (await room("codexworktalk")).entries.some((e) => e.kind === "system" &&
+      /fresh session so the permission change applies/.test(e.text || "") && /codex/.test(e.text || "")));
 
   // A session made in Work is not resumed after the room moves to Talk, and
   // the room says the conversation is new.
