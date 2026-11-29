@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { newCapEdges, publicRelayRun, normalizeHopBudget, requireMessageHopBudget, resolveRelaySafetyLimit } from "../lib/budget-policy.mjs";
 import { relayAllowanceNote } from "../lib/budget-prompts.mjs";
 import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
-import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict } from "../lib/billing.mjs";
+import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict, isBillingVar } from "../lib/billing.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
@@ -256,4 +256,25 @@ test("P1: only the exact ChatGPT line passes the Codex check", () => {
     [0, "Logged in using an API key"], [0, "Not logged in"], [0, "Logged in using ChatGPT\nalso API key"],
     [0, "Not logged in using ChatGPT; logged in using an API key"], [0, ""], [1, "Logged in using ChatGPT"],
   ]) assert.equal(codexLoginVerdict(code, out).ok, false, out);
+});
+
+test("P1: every ANTHROPIC_*/OPENAI_*/CLAUDE_CODE_USE_* variable counts as a billing variable", () => {
+  for (const k of ["ANTHROPIC_PROFILE", "anthropic_model", "OPENAI_ORG_ID", "CLAUDE_CODE_USE_VERTEX", "AWS_BEARER_TOKEN_BEDROCK", "CODEX_API_KEY"]) {
+    assert.equal(isBillingVar(k), true, k);
+  }
+  for (const k of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PATH", "HOME", "CLAUDECODE"]) assert.equal(isBillingVar(k), false, k);
+  assert.deepEqual(Object.keys(subscriptionEnv({ ANTHROPIC_PROFILE: "p", CODEX_HOME: "/c" })), ["CODEX_HOME"]);
+});
+
+test("P1: subscription billing allows only Extra CLI args that cannot change sign-in or settings", () => {
+  assert.equal(billingArgsConflict("claude", []), null);
+  assert.equal(billingArgsConflict("claude", ["--permission-mode", "acceptEdits"]), null);
+  assert.equal(billingArgsConflict("claude", ["--model=opus", "--add-dir", "/x"]), null);
+  assert.equal(billingArgsConflict("codex", ["-m", "gpt-5"]), null);
+  for (const [p, a] of [
+    ["claude", ["--settings", "x.json"]], ["claude", ["--setting-sources", "project"]], ["claude", ["--mcp-config", "m.json"]],
+    ["claude", ["stray"]], ["codex", ["-c", "model_provider=\"x\""]], ["codex", ["--config=model_provider=x"]],
+    ["codex", ["--profile", "p"]], ["codex", ["--oss"]], ["codex", ["-p", "p"]],
+  ]) assert.ok(billingArgsConflict(p, a), JSON.stringify([p, a]));
+  assert.equal(billingArgsConflict("gemini", ["--anything"]), null);
 });

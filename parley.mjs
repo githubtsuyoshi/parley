@@ -26,7 +26,7 @@ import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
-import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict } from "./lib/billing.mjs";
+import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict } from "./lib/billing.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Keep the browser and backend on the same build. Previously the server read
@@ -1492,7 +1492,7 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
     const conflict = claudeTalkConflict(cfg);
     if (conflict) throw new AdapterError(`Claude seat "${seat}" was not started: ${conflict}`);
   }
-  await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
+  const launch = await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
   // Every Talk turn — ordinary, resumed or listener — is protected, so it runs
   // under Plan. For a seat without Full access (the only kind Talk allows),
   // Plan is a flag on the same native session, so the session scope and
@@ -1588,9 +1588,10 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
     }
   };
 
+  assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
   const r = await runCli(resolveCommand(cfg.command), args, {
     cwd: workDir(room), timeoutMs: seatTimeout(room, "claude"), input, onLine, room, agent: "claude",
-    env: childEnvFor(room, seat), // P1
+    env: launch.env, // P1: the environment the sign-in check ran with
   });
 
   if (r.stopped) throw new AdapterError("claude was stopped by you", { stopped: true });
@@ -1623,7 +1624,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     const conflict = codexTalkConflict(cfg);
     if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
   }
-  await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
+  const launch = await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
   // P3: in Talk, resume only a "talk-ro" session with an explicit id, and only
   // under the verified conditions (version, OS, config, launch shape).
   const saved = room.state.agents[seat];
@@ -1657,6 +1658,9 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   // `exec` and `exec resume`; resume rejects it after the subcommand. The root
   // is an isolated per-invocation copy because Codex grants it write access.
   const args = inputDir ? ["--add-dir", inputDir] : [];
+  // P1: with subscription billing, pin the built-in OpenAI provider so no
+  // config profile can route the turn to an API-key provider.
+  if (billingGuarded(room, seat)) args.push("-c", 'model_provider="openai"');
   // P3: Talk pins approvals (and, on resume, the sandbox) as global options.
   if (talkRoom) args.push(...CODEX_TALK_PINS);
   if (talkRoom && sess) args.push("-c", 'sandbox_mode="read-only"');
@@ -1711,9 +1715,10 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     }
   };
 
+  assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
   const r = await runCli(spec, args, {
     cwd: workDir(room), timeoutMs: seatTimeout(room, "codex"), input, onLine, room, agent: "codex",
-    env: childEnvFor(room, seat), // P1
+    env: launch.env, // P1: the environment the sign-in check ran with
   });
 
   let fileText = null;
@@ -2665,35 +2670,53 @@ function billingGuarded(room, seat) {
 function childEnvFor(room, seat) {
   return billingGuarded(room, seat) ? subscriptionEnv(process.env) : process.env;
 }
-const SUBSCRIPTION_CHECK_TTL_MS = 60000;
-const subscriptionChecks = new Map();
 // Ask the very executable, with the very environment and folder a turn would
-// use, how it is signed in. { ok, reason }.
-async function subscriptionVerdict(room, seat, spec) {
+// use, how it is signed in. { ok, reason }. Never cached: a login can change
+// between turns, and an old success must not launch a new one.
+async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, seat)) {
   if (!billingGuarded(room, seat)) return { ok: true, reason: "API billing allowed for this room" };
   if (!spec || spec.error) return { ok: false, reason: (spec && spec.error) || "command not found" };
   const pid = providerIdOf(room, seat);
+  // Extra CLI args the check does not see could change the sign-in or the
+  // settings the turn loads; only an allowlist runs with subscription billing.
+  const argsConflict = billingArgsConflict(pid, room.cfg.agents[seat].extraArgs);
+  if (argsConflict) return { ok: false, reason: argsConflict };
   const cwd = workDir(room);
-  const key = [pid, spec.cmd, ...spec.pre, cwd].join("\0");
-  const hit = subscriptionChecks.get(key);
-  if (hit && Date.now() - hit.at < SUBSCRIPTION_CHECK_TTL_MS) return hit.verdict;
   const args = pid === "claude" ? ["auth", "status", "--json"] : ["login", "status"];
-  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env: childEnvFor(room, seat) });
+  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env });
   const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
   // A launch failure stays as actionable as on a turn: name the OS error.
   const verdict = r.spawnError
     ? { ok: false, reason: `could not launch ${pid}: ${String(r.stderr || "spawn failed").trim().slice(0, 200)}` }
     : r.timedOut ? { ok: false, reason: `the ${pid} sign-in check timed out` }
     : pid === "claude" ? claudeAuthVerdict(r.code, r.stdout) : codexLoginVerdict(r.code, text);
-  if (verdict.ok) subscriptionChecks.set(key, { at: Date.now(), verdict });
-  else subscriptionChecks.delete(key);
   return verdict;
 }
+// The launch conditions a check vouches for. A turn launches only if they are
+// still exactly these when the CLI is spawned.
+function launchSnapshot(room, seat) {
+  const cfg = room.cfg.agents[seat];
+  return JSON.stringify({ billing: billingModeOf(room.cfg), command: cfg.command || null,
+    extraArgs: cfg.extraArgs || [], cwd: workDir(room), mode: room.cfg.mode });
+}
+// Checks the sign-in and returns { env, snapshot } for the launch. Call
+// assertLaunchUnchanged(room, seat, launch) right before spawning.
 async function requireSubscription(room, seat, spec) {
-  const v = await subscriptionVerdict(room, seat, spec);
+  const snapshot = launchSnapshot(room, seat);
+  const env = childEnvFor(room, seat);
+  const v = await subscriptionVerdict(room, seat, spec, env);
   if (!v.ok) {
     throw new AdapterError(`${seat} was not started: ${v.reason}. Parley keeps Claude and Codex on your subscription — ` +
       "sign in with the subscription, or set this room's billing to \"api\" to allow API billing.");
+  }
+  const launch = { env, snapshot };
+  assertLaunchUnchanged(room, seat, launch);
+  return launch;
+}
+function assertLaunchUnchanged(room, seat, launch) {
+  if (launchSnapshot(room, seat) !== launch.snapshot) {
+    throw new AdapterError(`${seat} was not started: the room's billing or this seat's launch settings changed ` +
+      "while its sign-in was being checked, so nothing was launched. Send the message again.");
   }
 }
 
@@ -7718,6 +7741,11 @@ const server = http.createServer(async (req, res) => {
             : pid === "codex" ? codexTalkConflict(agentCfg) : null; // P2 / P3
           if (conflict) return json(res, 400, { error: `${id}: ${conflict}` });
         }
+        // P1: with subscription billing, only an allowlist of Extra CLI args.
+        if (next.billing === "subscription" && (pid === "claude" || pid === "codex")) {
+          const argsConflict = billingArgsConflict(pid, agentCfg.extraArgs);
+          if (argsConflict) return json(res, 400, { error: `${id}: ${argsConflict}` });
+        }
       }
       const nextScopes = Object.fromEntries(scopeSeats
         .filter((id) => next.agents[id])
@@ -7751,6 +7779,13 @@ const server = http.createServer(async (req, res) => {
       for (const id of modeResetSeats) resetRequiredSeats.add(id);
       for (const id of sandboxChangedSeats) resetRequiredSeats.add(id);
       for (const id of scopeChangedSeats) resetRequiredSeats.add(id);
+      // P1: a billing change restarts Claude and Codex sessions, so nothing
+      // made under one billing mode carries over into the other.
+      if (billingModeOf(room.cfg) !== next.billing) {
+        for (const id of seatIds(room)) {
+          if (["claude", "codex"].includes(providerIdOf(room, id))) resetRequiredSeats.add(id);
+        }
+      }
 
       // Applying immediately is safe for permissions and sandboxes. The running
       // process keeps the flags it launched with (nothing can change those once

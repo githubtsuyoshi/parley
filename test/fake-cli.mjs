@@ -94,19 +94,22 @@ if (argv.length === 1 && argv[0] === "--version") {
 // FAKE_CLAUDE_AUTH_METHOD / FAKE_CODEX_LOGIN let a wrapper pose as an API-key
 // login (or anything else); FAKE_AUTH_FAIL makes the check fail. Every check
 // is recorded in FAKE_AUTH_LOG (cwd and which billing variables it could see).
-const BILLING_VARS = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
-const visibleBillingVars = () => BILLING_VARS.filter((k) => process.env[k] !== undefined);
+const visibleBillingVars = () => Object.keys(process.env).filter((k) =>
+  /^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_USE_)/i.test(k) || /^(CODEX_API_KEY|AWS_BEARER_TOKEN_BEDROCK)$/i.test(k)).sort();
 const authCheck = (argv[0] === "auth" && argv[1] === "status") ? "claude" : (argv[0] === "login" && argv[1] === "status") ? "codex" : null;
 if (authCheck) {
   if (process.env.FAKE_AUTH_LOG) {
     fs.appendFileSync(process.env.FAKE_AUTH_LOG, JSON.stringify({ check: authCheck, cwd: process.cwd(), keys: visibleBillingVars() }) + "\n");
   }
   if (process.env.FAKE_AUTH_FAIL) process.exit(1);
+  // FAKE_AUTH_DELAY_MS holds the check open; FAKE_AUTH_SWITCH_FILE, once it
+  // exists, turns the answer into an API-key login.
+  if (process.env.FAKE_AUTH_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AUTH_DELAY_MS)));
+  const switched = process.env.FAKE_AUTH_SWITCH_FILE && fs.existsSync(process.env.FAKE_AUTH_SWITCH_FILE);
   if (authCheck === "claude") {
-    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: process.env.FAKE_CLAUDE_AUTH_METHOD || "claude.ai", email: "fake@example.invalid" }) + "\n");
+    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: switched ? "api_key" : (process.env.FAKE_CLAUDE_AUTH_METHOD || "claude.ai"), email: "fake@example.invalid" }) + "\n");
   } else {
-    process.stderr.write((process.env.FAKE_CODEX_LOGIN || "Logged in using ChatGPT") + "\n");
+    process.stderr.write((switched ? "Logged in using an API key" : (process.env.FAKE_CODEX_LOGIN || "Logged in using ChatGPT")) + "\n");
   }
   process.exit(0);
 }

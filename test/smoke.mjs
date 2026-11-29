@@ -216,7 +216,8 @@ const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-op
     // Hardening P1: billing variables Parley must keep away from Claude/Codex
     // children in subscription mode, and a log of every sign-in check.
     ANTHROPIC_API_KEY: "sk-ant-parley-test", ANTHROPIC_AUTH_TOKEN: "parley-test-token",
-    OPENAI_API_KEY: "sk-parley-test", CODEX_API_KEY: "parley-test-codex", FAKE_AUTH_LOG: AUTH_LOG },
+    OPENAI_API_KEY: "sk-parley-test", CODEX_API_KEY: "parley-test-codex", FAKE_AUTH_LOG: AUTH_LOG,
+    ANTHROPIC_PROFILE: "parley-test-profile", OPENAI_ORG_ID: "org-parley-test" },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -5107,6 +5108,100 @@ async function main() {
       doc.data.seats && doc.data.seats[seatName] && doc.data.seats[seatName].ok === false &&
       doc.data.seats[seatName].stage === "billing", JSON.stringify(doc.data.seats && doc.data.seats[seatName]));
   }
+
+  // P1 review: launch conditions the sign-in check cannot see.
+  // ① Extra CLI args: only an allowlist runs with subscription billing.
+  await api("POST", "/api/rooms", { name: "billingargs" });
+  await useFakes("billingargs");
+  await cfg("billingargs", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  for (const [label, seatName, extraArgs] of [
+    ["Claude --settings", "claude", ["--settings", "billing.json"]],
+    ["Claude --setting-sources", "claude", ["--setting-sources", "project"]],
+    ["Codex -c model_provider", "codex", ["-c", 'model_provider="custom"']],
+    ["Codex --profile", "codex", ["--profile", "apikey"]],
+    ["Codex --oss", "codex", ["--oss"]],
+  ]) {
+    const refused = await cfg("billingargs", { agents: { [seatName]: { extraArgs } } });
+    ok(`P1: subscription billing refuses ${label}`, refused.status === 400 &&
+      /not allowed with subscription billing/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  ok("P1: …but allows a permission flag", (await cfg("billingargs", { agents: { claude: { extraArgs: ["--permission-mode", "acceptEdits"] } } })).status === 200);
+  await cfg("billingargs", { agents: { claude: { extraArgs: [] } } });
+  // A room.json written before P1 with such an arg never launches.
+  const legacyArgsWrap = writeAuthWrapper("billing-legacy-args", "");
+  const legacyArgsDir = path.join(ROOT, "billinglegacyargs");
+  fs.mkdirSync(path.join(legacyArgsDir, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(legacyArgsDir, "room.json"), JSON.stringify({
+    defaultAgent: "claude", mode: "work", maxHops: 0, pairRounds: 0, projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: legacyArgsWrap.file, model: null, effort: null, extraArgs: ["--settings", "billing.json"], lurk: false },
+      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(legacyArgsDir, "events.jsonl"), "");
+  fs.writeFileSync(path.join(legacyArgsDir, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } }, lastAddressed: "claude", pair: null,
+  }, null, 2));
+  await room("billinglegacyargs");
+  await say("billinglegacyargs", "@claude SAY:SHOULDNOTRUN");
+  d = await idle("billinglegacyargs");
+  ok("P1: a legacy room with an auth-affecting Extra CLI arg launches no model call",
+    legacyArgsWrap.runs() === 0 && d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+      /not allowed with subscription billing/.test(e.text || "")),
+    JSON.stringify({ runs: legacyArgsWrap.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  // Codex is pinned to the built-in provider with subscription billing.
+  await say("billingargs", "@codex ARGJSON");
+  d = await idle("billingargs");
+  const pinnedArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P1: subscription billing pins Codex to the built-in OpenAI provider",
+    pinnedArgv.some((a, i) => a === "-c" && pinnedArgv[i + 1] === 'model_provider="openai"'), JSON.stringify(pinnedArgv));
+
+  // ② A login that switches to an API key after a successful check is caught
+  // on the next turn (no cached success).
+  const switchFile = path.join(ROOT, "billing-switch.flag");
+  const switchWrap = writeAuthWrapper("billing-switch", `process.env.FAKE_AUTH_SWITCH_FILE = ${JSON.stringify(switchFile)};\n`);
+  await api("POST", "/api/rooms", { name: "billingswitch" });
+  await useFakes("billingswitch");
+  await cfg("billingswitch", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: switchWrap.file }, codex: { lurk: false } } });
+  await say("billingswitch", "@claude SAY:FIRSTOK");
+  await idle("billingswitch");
+  fs.writeFileSync(switchFile, "switched\n");
+  await say("billingswitch", "@claude SAY:SECONDSHOULDNOTRUN");
+  d = await idle("billingswitch");
+  ok("P1: after a login switches to an API key, the next turn is refused (no cached success)",
+    switchWrap.runs() === 1 && !d.entries.some((e) => e.author === "claude" && e.text === "SECONDSHOULDNOTRUN") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not a claude\.ai subscription/.test(e.text || "")),
+    JSON.stringify({ runs: switchWrap.runs() }));
+
+  // ③ Billing changes while the check is still running: nothing launches.
+  const slowWrap = writeAuthWrapper("billing-slow", `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+  await api("POST", "/api/rooms", { name: "billingrace" });
+  await useFakes("billingrace");
+  await cfg("billingrace", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: slowWrap.file }, codex: { lurk: false } } });
+  await say("billingrace", "@claude SAY:RACESHOULDNOTRUN");
+  await waitRoom("billingrace", (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+  await new Promise((r) => setTimeout(r, 400));
+  const raceCfg = await cfg("billingrace", { billing: "api" });
+  d = await idle("billingrace", 30000);
+  ok("P1: a billing change during the sign-in check launches nothing",
+    raceCfg.status === 200 && slowWrap.runs() === 0 &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /changed\s+while its sign-in was being checked/.test(e.text || "")),
+    JSON.stringify({ cfg: raceCfg.status, runs: slowWrap.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+
+  // ④ Stop while the check is running: nothing launches.
+  const stopWrap = writeAuthWrapper("billing-stop", `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+  await api("POST", "/api/rooms", { name: "billingstop" });
+  await useFakes("billingstop");
+  await cfg("billingstop", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: stopWrap.file }, codex: { lurk: false } } });
+  await say("billingstop", "@claude SAY:STOPSHOULDNOTRUN");
+  await waitRoom("billingstop", (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+  await new Promise((r) => setTimeout(r, 400));
+  await api("POST", "/api/stop", { room: "billingstop", agent: "claude" });
+  d = await idle("billingstop", 30000);
+  await new Promise((r) => setTimeout(r, 2600)); // let the held check finish
+  ok("P1: Stop during the sign-in check launches no model call",
+    stopWrap.runs() === 0 && !d.entries.some((e) => e.author === "claude" && e.text === "STOPSHOULDNOTRUN"),
+    JSON.stringify({ runs: stopWrap.runs() }));
 
   // An explicit API-billing room passes keys through and skips the check.
   const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
