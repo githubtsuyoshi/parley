@@ -333,6 +333,35 @@ test("P1 r3: the Codex verdict goes by keys, not words, and refuses what it cann
   assert.match(verdict('model = "x').reason, /could not be parsed/);
 });
 
+test("P1 r4: escaped key names are decoded exactly as TOML 1.0 defines them", () => {
+  const verdict = (text) => codexBillingConfigVerdict([{ label: "project", text }]);
+  assert.deepEqual(tomlKeyPaths('"na\\u006De" = 1'), [["name"]]);
+  assert.deepEqual(tomlKeyPaths('"\\U0001F600" = 1'), [["\u{1F600}"]]);
+  for (const text of ['"model\\u005fprovider" = "MARK"', '"\\u006Dodel_provider" = "MARK"', '"pro\\U00000066ile" = "MARK"',
+    '[tools]\n"base\\u005Furl" = "MARK"', 'x = { "env\\u005fkey" = "MARK" }', 'Model_Provider = "MARK"']) {
+    const v = verdict(text);
+    assert.equal(v.ok, false, text);
+    assert.ok(!/MARK/.test(v.reason), v.reason);
+  }
+});
+
+test("P1 r4: invalid TOML is refused, valid TOML is not", () => {
+  for (const bad of ["count = 01", "a = 1\na = 2", "[t]\n[t]", "a.b = 1\n[a.b]", "a = 1\na.b = 2", "a = {x = 1}\na.y = 2",
+    "a = {x = 1, x = 2}", '[fruit]\napple.color = 1\n[fruit.apple]', 'x = "\\q"', 'x = "\\uD800"', '"a\\u0" = 1',
+    "x = 1__0", "x = _1", "x = 1_", 'x = "\x01"', "a = 1\r b = 2", 'k = """never closed']) {
+    assert.throws(() => tomlKeyPaths(bad), TomlSyntaxError, JSON.stringify(bad));
+    assert.equal(codexBillingConfigVerdict([{ label: "user", text: bad }]).ok, false, JSON.stringify(bad));
+  }
+  const valid = [
+    "[fruit]", 'apple.color = "red"', "apple.taste.sweet = true", "[fruit.apple.texture]", "smooth = true",
+    "[[mcp.list]]", "a = 1", "[[mcp.list]]", "a = 2", "[a.b.c]", "[a]",
+    "when = 1979-05-27 07:32:00Z", "f = 6.02e23", "h = 0xDEAD_beef", "z = 0", "neg = -0.5",
+    's = """a \\"quoted\\" \\', '    end"""', 's2 = """x\\""""', "l = '''it's'''", 'e = "\\u00e9"',
+    "arr = [ { k = 1 }, { k = 2 } ]",
+  ].join("\n");
+  assert.equal(codexBillingConfigVerdict([{ label: "user", text: valid }]).ok, true);
+});
+
 test("P1: Codex config layers with a provider, profile or sign-in option stop the seat", () => {
   assert.equal(codexBillingConfigVerdict([{ label: "user", text: null }]).ok, true);
   assert.equal(codexBillingConfigVerdict([{ label: "user", text: 'model = "gpt-5"\n[windows]\nsandbox = "elevated"\n# model_provider = "x"\n' }]).ok, true);

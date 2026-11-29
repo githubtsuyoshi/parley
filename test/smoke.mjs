@@ -5256,6 +5256,7 @@ async function main() {
     ok(`P1: ${label} — the health check says so`, doc.data.seats[seatName].stage === "billing",
       JSON.stringify(doc.data.seats[seatName]));
   };
+  let layerCase = 0;
   for (const [label, seatName, rel, text] of [
     ["a project .claude/settings.json with apiKeyHelper", "claude", [".claude", "settings.json"], '{ "apiKeyHelper": "/bin/echo PARLEY-HELPER-MARK" }'],
     ["a project .claude/settings.local.json that sets an API key", "claude", [".claude", "settings.local.json"], '{ "env": { "ANTHROPIC_API_KEY": "PARLEY-KEY-MARK" } }'],
@@ -5267,9 +5268,13 @@ async function main() {
     ["a project .codex/config.toml setting the provider inside a table", "codex", [".codex", "config.toml"], '[profiles.parleymark]\nmodel = "x"\n'],
     ["a project .codex/config.toml with an inline-table provider", "codex", [".codex", "config.toml"], 'tools = { model_provider = "parley-mark" }\n'],
     ["a project .codex/config.toml that cannot be parsed", "codex", [".codex", "config.toml"], 'model = "parley-mark\n'],
+    // review r4: an escaped key name is the same key to Codex; invalid TOML
+    // (a key set twice) is refused, not read past.
+    ["a project .codex/config.toml naming the provider key with a Unicode escape", "codex", [".codex", "config.toml"], '"model\\u005fprovider" = "parley-mark"\n'],
+    ["a project .codex/config.toml that sets a key twice", "codex", [".codex", "config.toml"], 'model = "a"\nmodel = "parley-mark"\n'],
     ["a project .claude/settings.json that is a JSON array", "claude", [".claude", "settings.json"], '["PARLEY-MARK"]'],
   ]) {
-    const name = `billinglayer${seatName}${label.length}${label.split(" ").length}`;
+    const name = `billinglayer${seatName}${++layerCase}`;
     const { w, ws } = await layerRoom(name, seatName);
     fs.mkdirSync(path.join(ws, rel[0]), { recursive: true });
     fs.writeFileSync(path.join(ws, ...rel), text);
