@@ -284,7 +284,9 @@ const PROVIDERS = {
       // `--last` resumes "whatever ran most recently", which is not this room's
       // thread and not a durable identity.
       sentinelSessionRefs: ["--last"],
-      sentinelNote: "Note: {seat} did not report a thread id, so Parley will resume its most recent session (--last). Using {seat} outside Parley at the same time could cross threads.",
+      // Hardening P4: never fall back to `--last` (it can pick up another
+      // room's or another tool's session). A turn without an id keeps none.
+      sentinelNote: "Note: {seat} did not report a conversation id, so Parley will start a new conversation on its next turn rather than guess with --last.",
       sessionFixedFields: ["sandbox"],
       resetOnRoomModeChange: true,
     },
@@ -1179,6 +1181,18 @@ function retireOutdatedSession(room, agent, turnScope = {}) {
     room.state.agents[agent].sessionRef = null;
     saveState(room);
   }
+  // P4: `--last` is a guess, not an identity. A stored one (written by an
+  // older build) is never resumed, in Work or Talk.
+  if (seat.sessionRef === "--last" && providerIdOf(room, agent) === "codex") {
+    room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
+    saveState(room);
+    appendEntry(room, {
+      kind: "system", author: "system",
+      text: `ℹ ${agent} starts a new conversation: its saved session had no conversation id (--last), and Parley no longer guesses which session to resume.`,
+      meta: { agent, notice: "codex-last-dropped" },
+    });
+  }
   // P3: Talk resumes only a session made by a read-only Talk turn. A session
   // left from Work, one of unknown origin, or a legacy `--last` is dropped
   // here, and the room is told the conversation is new.
@@ -1642,8 +1656,9 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   // P3: Talk pins approvals (and, on resume, the sandbox) as global options.
   if (talkRoom) args.push(...CODEX_TALK_PINS);
   if (talkRoom && sess) args.push("-c", 'sandbox_mode="read-only"');
-  if (sess === "--last") args.push("exec", "resume", "--last");
-  else if (sess) args.push("exec", "resume", sess);
+  // P4: never `resume --last`; a session without an id is not resumed.
+  if (sess === "--last") sess = null;
+  if (sess) args.push("exec", "resume", sess);
   else args.push("exec", "--sandbox", sandbox, "-C", workDir(room));
   // Fresh `codex exec --image` is variadic, whereas `exec resume --image`
   // consumes one path. Put the image flags before a known option so --json
@@ -1718,7 +1733,12 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     }
     return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
   }
-  return { text: text || "", emptyReply: !text, sessionRef: threadRef || "--last", sessionOrigin: "work", sentinelThread: !threadRef || threadRef === "--last", usage };
+  // P4: without a concrete thread id this turn keeps no session, so the next
+  // one starts fresh instead of resuming "whatever ran last".
+  if (!threadRef || threadRef === "--last") {
+    return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: true, usage };
+  }
+  return { text: text || "", emptyReply: !text, sessionRef: threadRef, sessionOrigin: "work", sentinelThread: false, usage };
 }
 
 // `auto` is Parley's "follow the room", matching Claude's field, rather than one

@@ -4999,6 +4999,24 @@ async function main() {
   const afterSwitch = argvFrom(lastAgent(d, "codex"));
   ok("P3: the Work session is not resumed in Talk", freshReadOnly(afterSwitch), JSON.stringify(afterSwitch));
 
+  // Hardening P4 in Work: a turn without a thread id is not followed by
+  // `resume --last`; the next turn starts fresh, and a concrete id still resumes.
+  await api("POST", "/api/rooms", { name: "codexworknoid" });
+  await useFakes("codexworknoid");
+  await cfg("codexworknoid", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexworknoid", "@codex NOTHREAD ARGJSON");
+  await idle("codexworknoid");
+  await say("codexworknoid", "@codex ARGJSON");
+  d = await idle("codexworknoid");
+  const workAfterNoId = argvFrom(lastAgent(d, "codex"));
+  ok("P4: in Work, the turn after one without a thread id starts fresh, never --last",
+    execArgs(workAfterNoId)[1] !== "resume" && !workAfterNoId.includes("--last"), JSON.stringify(workAfterNoId));
+  await say("codexworknoid", "@codex ARGJSON");
+  d = await idle("codexworknoid");
+  const workResumed = execArgs(argvFrom(lastAgent(d, "codex")));
+  ok("P4: …and a concrete thread id is still resumed in Work",
+    workResumed[1] === "resume" && /^fake-thread-/.test(workResumed[2] || ""), JSON.stringify(workResumed));
+
   // A legacy `--last` sentinel in a Talk room is not resumed either.
   const codexLegacy = path.join(ROOT, "codexlastlegacy");
   fs.mkdirSync(path.join(codexLegacy, "workspace"), { recursive: true });
@@ -5022,7 +5040,7 @@ async function main() {
   ok("P3: a legacy --last in Talk is not resumed", freshReadOnly(legacyLastArgv) &&
     !legacyLastArgv.includes("--last"), JSON.stringify(legacyLastArgv));
   ok("P3: …and the room is told Codex starts a new conversation",
-    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-talk-fresh"));
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-last-dropped"));
 
   // A conflicting legacy Talk room never starts Codex: not for the health
   // check and not for a turn.
@@ -7996,35 +8014,40 @@ async function main() {
     surpriseState.agents.codex.promptSessionRef === surpriseState.agents.codex.sessionRef,
     JSON.stringify(surpriseState.agents.codex));
 
-  // `--last` is a lookup instruction, not a session identity. Successful turns
-  // that report no concrete id must re-send idempotent current-state text until
-  // a later turn graduates to a real thread id.
-  seedPromptRoom("promptsentinel", { mode: "work" }, { // P3: Talk never resumes --last
+  // Hardening P4: `--last` is a lookup instruction, not a session identity,
+  // and Parley no longer falls back to it. A stored `--last` (older build) is
+  // dropped with a notice; a turn that reports no concrete id keeps no session,
+  // so every such turn starts fresh and is fully briefed; a later turn with a
+  // real thread id is kept and stamped as before. (Upstream re-sent update
+  // text to the `--last` session instead.)
+  seedPromptRoom("promptsentinel", { mode: "work" }, {
     claude: { sessionRef: null, cursor: 0 },
     codex: { sessionRef: "--last", cursor: 0 },
   });
-  const sentinelPrompts = [];
+  const sentinelBriefings = [];
   for (let i = 0; i < 2; i++) {
     await say("promptsentinel", "@codex NOTHREAD SAWWHAT");
     d = await idle("promptsentinel", 30000);
-    sentinelPrompts.push(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).prompt);
+    sentinelBriefings.push(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing || "");
   }
   let sentinelState = readState("promptsentinel");
-  ok("an unpinned --last session re-receives contract and note state every turn",
-    sentinelPrompts.every((p) => p.startsWith("[Update to your standing instructions") &&
-      p.includes("no room note is active")) &&
-    sentinelState.agents.codex.sessionRef === "--last" &&
-    sentinelState.agents.codex.promptSessionRef === undefined &&
-    sentinelState.agents.codex.briefingVersion === undefined &&
-    sentinelState.agents.codex.briefingFingerprint === undefined &&
-    sentinelState.agents.codex.roomNoteRevision === undefined,
+  ok("P4: a stored --last is dropped with a notice instead of resumed",
+    d.entries.filter((e) => e.meta && e.meta.notice === "codex-last-dropped").length === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  ok("P4: a turn without a thread id keeps no session (no --last fallback)",
+    sentinelState.agents.codex.sessionRef === null &&
+    sentinelState.agents.codex.promptSessionRef === undefined,
     JSON.stringify(sentinelState.agents.codex));
+  ok("P4: so each such turn starts fresh and is fully briefed",
+    sentinelBriefings.length === 2 && sentinelBriefings.every((b) => b.length > 0),
+    JSON.stringify(sentinelBriefings.map((b) => b.slice(0, 60))));
+  ok("P4: the room is told once that Codex reported no conversation id",
+    d.entries.filter((e) => e.kind === "system" && /did not report a conversation id/.test(e.text || "")).length === 1);
   await say("promptsentinel", "@codex SAWWHAT");
   d = await idle("promptsentinel", 30000);
   const graduatedPrompt = JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).prompt;
   sentinelState = readState("promptsentinel");
   ok("a later concrete thread id graduates to durable prompt stamping",
-    graduatedPrompt.startsWith("[Update to your standing instructions") &&
     /^fake-thread-/.test(sentinelState.agents.codex.sessionRef || "") &&
     sentinelState.agents.codex.promptSessionRef === sentinelState.agents.codex.sessionRef &&
     sentinelState.agents.codex.briefingVersion === currentPromptVersion &&
