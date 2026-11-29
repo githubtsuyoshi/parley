@@ -721,10 +721,12 @@ async function codexTalkResumeVerdict(spec, cfg, inputDir) {
   const version = await codexCliVersion(spec);
   if (!talkResumeVerified(version, process.platform, CODEX_TALK_RESUME_VERIFIED)) {
     return { ok: false, key: `version:${version || "unknown"}`,
-      why: `resuming read-only is not verified for Codex CLI ${version || "(unknown version)"} on ${process.platform}` };
+      why: CODEX_TALK_RESUME_VERIFIED.length
+        ? `resuming read-only is not verified for Codex CLI ${version || "(unknown version)"} on ${process.platform}`
+        : "resuming read-only is not enabled in this build" };
   }
   const config = codexConfigVerdict(readCodexConfig());
-  if (!config.ok) return { ok: false, key: "config", why: `the Codex config is not the verified setup (${config.reason})` };
+  if (!config.ok) return { ok: false, key: "config", why: "the Codex configuration does not match the verified setup" };
   return { ok: true, key: "ok", why: "" };
 }
 function codexTalkConflict(cfg) {

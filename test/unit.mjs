@@ -165,15 +165,20 @@ test("claude auth: an older CLI or a missing binary is unknown, not logged out",
 
 // Hardening P3: which Codex CLI versions may resume a session in a Talk room.
 test("P3: only the verified Codex CLI version and OS may resume in Talk", () => {
-  assert.deepEqual([...VERIFIED_CODEX_TALK_RESUME], ["0.171.0@win32"]);
+  // Production: no Talk resume until a re-verification records the effective
+  // sandbox configuration.
+  assert.deepEqual([...VERIFIED_CODEX_TALK_RESUME], []);
   assert.ok(Object.isFrozen(VERIFIED_CODEX_TALK_RESUME));
-  assert.equal(talkResumeVerified("0.171.0", "win32"), true);
+  assert.equal(talkResumeVerified("0.171.0", "win32"), false);
+  assert.equal(talkResumeVerified("0.171.0", "win32", ["0.171.0@win32"]), true);
   assert.equal(talkResumeVerified("0.171.0", "linux"), false);
   assert.equal(talkResumeVerified("0.171.0", "darwin"), false);
   assert.equal(talkResumeVerified("0.172.0", "win32"), false);
   assert.equal(talkResumeVerified("0.170.9", "win32"), false);
   assert.equal(talkResumeVerified(null, "win32"), false);
   assert.equal(talkResumeVerified("0.171.0", "win32", []), false);
+  assert.equal(talkResumeVerified("0.171.0", "linux", ["0.171.0@win32"]), false);
+  assert.equal(talkResumeVerified("0.172.0", "win32", ["0.171.0@win32"]), false);
   assert.equal(talkResumeVerified(null, "win32", ["*"]), false);
   assert.equal(talkResumeVerified("*", "win32", ["*"]), false);
 });
@@ -206,5 +211,12 @@ test("P3: only a Codex config without sandbox/approval/profile/Windows settings 
     'sandbox = "elevated"',
     'network_access = true',
     '[features]\nwindows_sandbox = true',
-  ]) assert.equal(codexConfigVerdict(risky).ok, false, risky);
+  ]) {
+    const v = codexConfigVerdict(risky);
+    assert.equal(v.ok, false, risky);
+    assert.ok(!v.reason.includes(risky.split("\n").pop().slice(0, 12)), "reason must not quote the setting");
+  }
+  const marked = codexConfigVerdict('[windows]\nsandbox = "PARLEY-SECRET-MARK-42"\n');
+  assert.equal(marked.ok, false);
+  assert.ok(!/PARLEY-SECRET-MARK-42|windows\]|sandbox =/.test(marked.reason), marked.reason);
 });

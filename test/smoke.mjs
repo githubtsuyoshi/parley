@@ -4933,7 +4933,7 @@ async function main() {
   await useFakes("codexgateconfig");
   await cfg("codexgateconfig", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
   fs.mkdirSync(path.dirname(TEST_CODEX_CONFIG), { recursive: true });
-  fs.writeFileSync(TEST_CODEX_CONFIG, '[windows]\nsandbox = "elevated"\n');
+  fs.writeFileSync(TEST_CODEX_CONFIG, '[windows]\nsandbox = "PARLEY-SECRET-MARK-42"\n');
   await say("codexgateconfig", "@codex ARGJSON");
   await idle("codexgateconfig");
   await say("codexgateconfig", "@codex ARGJSON");
@@ -4941,6 +4941,12 @@ async function main() {
   ok("P3: with a Windows sandbox setting in config.toml, Talk does not resume",
     noResume(d.entries) && freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
   ok("P3: …and the room is told once why", gateNotices(d.entries, "config") === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  const roomLog = fs.readFileSync(path.join(ROOT, "codexgateconfig", "events.jsonl"), "utf8") +
+    fs.readFileSync(path.join(ROOT, "codexgateconfig", "state.json"), "utf8");
+  ok("P3: the config's settings and values never reach the room (screen or saved history)",
+    !d.entries.some((e) => /PARLEY-SECRET-MARK-42|\[windows\]|sandbox = /.test(e.text || "")) &&
+    !/PARLEY-SECRET-MARK-42/.test(roomLog),
     JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
   fs.rmSync(TEST_CODEX_CONFIG, { force: true });
   await say("codexgateconfig", "@codex ARGJSON");
