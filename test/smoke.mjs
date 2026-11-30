@@ -5272,6 +5272,8 @@ async function main() {
     // (a key set twice) is refused, not read past.
     ["a project .codex/config.toml naming the provider key with a Unicode escape", "codex", [".codex", "config.toml"], '"model\\u005fprovider" = "parley-mark"\n'],
     ["a project .codex/config.toml that sets a key twice", "codex", [".codex", "config.toml"], 'model = "a"\nmodel = "parley-mark"\n'],
+    // review r5: dates/times are outside the supported subset -> refused.
+    ["a project .codex/config.toml with a date value", "codex", [".codex", "config.toml"], 'note = 2026-02-30\n'],
     ["a project .claude/settings.json that is a JSON array", "claude", [".claude", "settings.json"], '["PARLEY-MARK"]'],
   ]) {
     const name = `billinglayer${seatName}${++layerCase}`;

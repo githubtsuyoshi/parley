@@ -6,6 +6,7 @@ import { createCausalCoordinator } from "../lib/causal-coordinator.mjs";
 import { BILLING_ENV, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict, isBillingVar,
   claudeSettingsVerdict, codexBillingConfigVerdict } from "../lib/billing.mjs";
 import { tomlKeyPaths, TomlSyntaxError } from "../lib/toml-keys.mjs";
+import { findPython, corpus as tomlCorpus, compare as compareToml } from "./toml-diff.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "../lib/codex-talk-resume.mjs";
 
 function fixture({ budget = 0, overrides = {} } = {}) {
@@ -307,7 +308,7 @@ test("P1 r3: tomlKeyPaths reads the keys a Codex config sets", () => {
     '[projects."C:\\\\Users\\\\me\\\\work"]', 'trust_level = "trusted"',
     "[mcp_servers.docs]", 'command = "npx"', "args = [", '  "-y",  # comment', "  'pkg',", "]",
     'env = { TOKEN_NAME = "x", nested = { deep = 1 } }',
-    'note = """multi', 'line profile"""', "n = 1_000", "when = 2026-11-29T10:00:00Z", "a.b.c = true",
+    'note = """multi', 'line profile"""', "n = 1_000", "a.b.c = true",
   ].join("\n");
   const got = tomlKeyPaths(text).map((p) => p.join("/"));
   for (const want of ["model", "windows/sandbox", "projects/C:\\Users\\me\\work/trust_level", "mcp_servers/docs/args",
@@ -355,11 +356,33 @@ test("P1 r4: invalid TOML is refused, valid TOML is not", () => {
   const valid = [
     "[fruit]", 'apple.color = "red"', "apple.taste.sweet = true", "[fruit.apple.texture]", "smooth = true",
     "[[mcp.list]]", "a = 1", "[[mcp.list]]", "a = 2", "[a.b.c]", "[a]",
-    "when = 1979-05-27 07:32:00Z", "f = 6.02e23", "h = 0xDEAD_beef", "z = 0", "neg = -0.5",
+    "f = 6.02e23", "h = 0xDEAD_beef", "z = 0", "neg = -0.5",
     's = """a \\"quoted\\" \\', '    end"""', 's2 = """x\\""""', "l = '''it's'''", 'e = "\\u00e9"',
     "arr = [ { k = 1 }, { k = 2 } ]",
   ].join("\n");
   assert.equal(codexBillingConfigVerdict([{ label: "user", text: valid }]).ok, true);
+});
+
+test("P1 r6: dates and times are refused as unsupported; integers must fit 64 bits", () => {
+  for (const bad of ["x = 2026-02-30", "x = 2026-11-30", "x = 1979-05-27T07:32:00Z", "x = 1979-05-27 07:32:00",
+    "x = 07:32:00", "x = [2026-01-01]", "x = { d = 2026-01-01 }", "x = 9223372036854775808",
+    "x = -9223372036854775809", "x = 0x8000000000000000"]) {
+    assert.throws(() => tomlKeyPaths(bad), TomlSyntaxError, bad);
+    assert.equal(codexBillingConfigVerdict([{ label: "user", text: bad }]).ok, false, bad);
+  }
+  for (const okText of ["x = 9223372036854775807", "x = -9223372036854775808", "x = 0x7FFFFFFFFFFFFFFF", 'x = "2026-02-30"']) {
+    assert.doesNotThrow(() => tomlKeyPaths(okText), okText);
+  }
+});
+
+test("P1 r6: whatever Parley's TOML reader accepts, tomllib accepts with the same keys", (t) => {
+  const python = findPython();
+  if (!python) { t.skip("no Python 3.11+ with tomllib on PATH"); return; }
+  for (const seed of [20261130, 7]) {
+    const { problems, accepted, refused } = compareToml(python, tomlCorpus(4000, seed));
+    assert.deepEqual(problems.slice(0, 3), [], `seed ${seed}: ${problems.length} mismatches`);
+    assert.ok(accepted > 500 && refused > 500, `seed ${seed}: corpus too one-sided (${accepted}/${refused})`);
+  }
 });
 
 test("P1: Codex config layers with a provider, profile or sign-in option stop the seat", () => {
