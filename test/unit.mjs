@@ -349,7 +349,8 @@ test("P1 r4: escaped key names are decoded exactly as TOML 1.0 defines them", ()
 test("P1 r4: invalid TOML is refused, valid TOML is not", () => {
   for (const bad of ["count = 01", "a = 1\na = 2", "[t]\n[t]", "a.b = 1\n[a.b]", "a = 1\na.b = 2", "a = {x = 1}\na.y = 2",
     "a = {x = 1, x = 2}", '[fruit]\napple.color = 1\n[fruit.apple]', 'x = "\\q"', 'x = "\\uD800"', '"a\\u0" = 1',
-    "x = 1__0", "x = _1", "x = 1_", 'x = "\x01"', "a = 1\r b = 2", 'k = """never closed']) {
+    "x = 1__0", "x = _1", "x = 1_", 'x = "\x01"', "a = 1\r b = 2", 'k = """never closed',
+    "[a.b]\nx = 1\n[[a]]", "[a.b.c]\n[[a]]", "[a]\nb.c = 1\n[[a.b]]"]) {
     assert.throws(() => tomlKeyPaths(bad), TomlSyntaxError, JSON.stringify(bad));
     assert.equal(codexBillingConfigVerdict([{ label: "user", text: bad }]).ok, false, JSON.stringify(bad));
   }

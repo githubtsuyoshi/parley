@@ -29,6 +29,9 @@ export const SEEDS = [
   's = """a \\"quoted\\" \\\n    end"""\ns2 = """x\\""""\nl = \'\'\'it\'s\'\'\'\ne = "\\u00e9"\n',
   '"na\\u006De" = 1\n\'lit.key\' = 2\n"" = 3\nx = [ { k = 1 }, { k = 2 } ]\n',
   'n = +1_000\no = 0o17\nb = 0b1010\ni = -inf\nz = 0\nfl = 1e-05\n',
+  // header order matters: arrays of tables vs. sub-tables (P1 r6 review)
+  '[[srv]]\nname = "a"\n[srv.env]\nk = 1\n[[srv]]\nname = "b"\n[srv.env]\nk = 2\n[[srv.port]]\nn = 1\n',
+  '[tools.web]\non = true\n[tools]\nx = 1\n[[hooks]]\ncmd = "x"\n',
 ];
 // Characters a mutation may insert: TOML punctuation and lookalikes.
 const ALPHABET = ['"', "'", "=", ".", ",", "[", "]", "{", "}", "#", "\\", "u", "U", "0", "1", "_", "-", "+", "e",
