@@ -5356,6 +5356,82 @@ async function main() {
       pinned.some((a) => a.join(" ") === '-c model_provider="openai" login status'), JSON.stringify(pinned.slice(-3)));
   }
 
+  // ---- Hardening P5: Stop and the timeout reach the seat they name --------
+  // A seat's id need not be its provider's name ("alpha" driven by Claude),
+  // and two seats can share a provider. Stop, the process table and the
+  // timeout must all follow the seat, not the provider name.
+  const freeWithin = async (name, seatName, ms) => {
+    const until = Date.now() + ms;
+    for (;;) {
+      const x = await room(name);
+      if (!x.room.busy.includes(seatName)) return Date.now();
+      if (Date.now() > until) return null;
+      await sleep(80);
+    }
+  };
+  for (const [label, seats, target, other] of [
+    ["two Claude seats named apart", [{ id: "alpha", provider: "claude" }, { id: "beta", provider: "claude" }], "alpha", "beta"],
+    ["a renamed Codex seat beside a renamed Claude seat", [{ id: "dex", provider: "codex" }, { id: "chan", provider: "claude" }], "dex", "chan"],
+  ]) {
+    const name = `p5stop${target}`;
+    await api("POST", "/api/rooms", { name, seats });
+    await cfg(name, { hopBudget: 0, agents: { [target]: { command: FAKE, lurk: false }, [other]: { command: FAKE, lurk: false } } });
+    await say(name, `@${target} SAY:P5TARGETSHOULDNOTRUN SLEEP:20000`);
+    await waitRoom(name, (x) => x.room.busy.includes(target), `${target} to start`);
+    await say(name, `@${other} SAY:P5OTHERRUNS SLEEP:3000`);
+    await sleep(1500); // both the sign-in check and the turn itself are under way
+    const asked = Date.now();
+    const stop = await api("POST", "/api/stop", { room: name, agent: target });
+    const freed = await freeWithin(name, target, 6000);
+    const d = await idle(name, 40000);
+    ok(`P5: ${label} — Stop on "${target}" ends that seat's process`,
+      stop.status === 200 && freed !== null && freed - asked < 6000 &&
+      !d.entries.some((e) => e.author === target && /P5TARGETSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify({ stop: stop.status, freedAfterMs: freed && freed - asked, authors: d.entries.map((e) => e.author) }));
+    ok(`P5: ${label} — the other seat is not stopped`,
+      d.entries.some((e) => e.author === other && e.text === "P5OTHERRUNS"),
+      JSON.stringify(d.entries.filter((e) => e.author === other || e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // The timeout follows the seat too: a deep-effort seat gets the longer
+    // allowance even when its id is not "claude".
+    const name = "p5timeout";
+    await api("POST", "/api/rooms", { name, seats: [{ id: "deep", provider: "claude" }, { id: "plain", provider: "claude" }] });
+    await cfg(name, { hopBudget: 0, timeoutMs: 10000, agents: {
+      deep: { command: FAKE, lurk: false, effort: "max" }, plain: { command: FAKE, lurk: false } } });
+    await say(name, "@deep SAY:P5DEEPFINISHED SLEEP:12500");
+    const d = await idle(name, 40000);
+    ok("P5: a renamed deep-effort seat gets its own (longer) timeout",
+      d.entries.some((e) => e.author === "deep" && e.text === "P5DEEPFINISHED") &&
+      !d.entries.some((e) => e.kind === "system" && /timed out/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    await say(name, "@plain SAY:P5PLAINSHOULDTIMEOUT SLEEP:12500");
+    const d2 = await idle(name, 40000);
+    ok("P5: …while a plain seat in the same room keeps the room's timeout, named after itself",
+      d2.entries.some((e) => e.kind === "system" && /\bplain timed out after 10s/.test(e.text || "")),
+      JSON.stringify(d2.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // P1 left this open: Stop during the sign-in check must end the check's
+    // own process, not wait for it to finish.
+    const w = writeAuthWrapper("p5-auth-stop", `process.env.FAKE_AUTH_DELAY_MS = "8000";\n`);
+    const name = "p5authstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false, command: w.file }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P5AUTHSTOPSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+    await sleep(400);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const freed = await freeWithin(name, "claude", 4000);
+    const d = await idle(name, 30000);
+    ok("P5: Stop during the sign-in check ends the check's process at once",
+      freed !== null && freed - asked < 4000 && w.runs() === 0 &&
+      !d.entries.some((e) => e.author === "claude" && e.text === "P5AUTHSTOPSHOULDNOTRUN"),
+      JSON.stringify({ freedAfterMs: freed && freed - asked, runs: w.runs() }));
+  }
+
   // An explicit API-billing room passes keys through and skips the check.
   const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
   await api("POST", "/api/rooms", { name: "billingapi" });

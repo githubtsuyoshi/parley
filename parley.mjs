@@ -1591,12 +1591,12 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 
   assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
   const r = await runCli(resolveCommand(cfg.command), args, {
-    cwd: workDir(room), timeoutMs: seatTimeout(room, "claude"), input, onLine, room, agent: "claude",
+    cwd: workDir(room), timeoutMs: seatTimeout(room, seat), input, onLine, room, agent: seat, // P5: this seat, whatever its name
     env: launch.env, // P1: the environment the sign-in check ran with
   });
 
-  if (r.stopped) throw new AdapterError("claude was stopped by you", { stopped: true });
-  if (r.timedOut) throw new AdapterError(`claude timed out after ${Math.round(seatTimeout(room, "claude") / 1000)}s — raise "Timeout" in Settings if it needs longer`);
+  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
   if (r.spawnError) throw new AdapterError(`could not launch claude (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`claude (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
@@ -1718,7 +1718,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
 
   assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
   const r = await runCli(spec, args, {
-    cwd: workDir(room), timeoutMs: seatTimeout(room, "codex"), input, onLine, room, agent: "codex",
+    cwd: workDir(room), timeoutMs: seatTimeout(room, seat), input, onLine, room, agent: seat, // P5: this seat, whatever its name
     env: launch.env, // P1: the environment the sign-in check ran with
   });
 
@@ -1726,8 +1726,8 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   try { fileText = fs.readFileSync(tmp, "utf8").trim() || null; } catch { /* no file */ }
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
 
-  if (r.stopped) throw new AdapterError("codex was stopped by you", { stopped: true });
-  if (r.timedOut) throw new AdapterError(`codex timed out after ${Math.round(seatTimeout(room, "codex") / 1000)}s — raise "Timeout" in Settings if it needs longer`);
+  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
   if (r.spawnError) throw new AdapterError(`could not launch codex (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`codex (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
@@ -2711,7 +2711,9 @@ const CODEX_PROVIDER_PIN = ["-c", 'model_provider="openai"'];
 // Ask the very executable, with the very environment and folder a turn would
 // use, how it is signed in. { ok, reason }. Never cached: a login can change
 // between turns, and an old success must not launch a new one.
-async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, seat)) {
+// `track` (P5): the check runs as part of this seat's turn, so its process is
+// registered on the seat's run and Stop / the run's stop mark reach it.
+async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, seat), { track = false } = {}) {
   if (!billingGuarded(room, seat)) return { ok: true, reason: "API billing allowed for this room" };
   if (!spec || spec.error) return { ok: false, reason: (spec && spec.error) || "command not found" };
   const pid = providerIdOf(room, seat);
@@ -2726,7 +2728,8 @@ async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, sea
     : codexBillingConfigVerdict(codexConfigLayers(cwd));
   if (!layers.ok) return { ok: false, reason: `${layers.reason}; Parley cannot confirm subscription billing` };
   const args = pid === "claude" ? ["auth", "status", "--json"] : [...CODEX_PROVIDER_PIN, "login", "status"];
-  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env });
+  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env, ...(track ? { room, agent: seat } : {}) });
+  if (r.stopped) return { ok: false, stopped: true, reason: "stopped" };
   const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
   // A launch failure stays as actionable as on a turn: name the OS error.
   const verdict = r.spawnError
@@ -2762,7 +2765,8 @@ function launchSnapshot(room, seat) {
 async function requireSubscription(room, seat, spec) {
   const snapshot = launchSnapshot(room, seat);
   const env = childEnvFor(room, seat);
-  const v = await subscriptionVerdict(room, seat, spec, env);
+  const v = await subscriptionVerdict(room, seat, spec, env, { track: true });
+  if (v.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
   if (!v.ok) {
     throw new AdapterError(`${seat} was not started: ${v.reason}. Parley keeps Claude and Codex on your subscription — ` +
       "sign in with the subscription, or set this room's billing to \"api\" to allow API billing.");
