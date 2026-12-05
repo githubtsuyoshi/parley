@@ -1010,21 +1010,32 @@ function killTree(child) {
 // The same request without blocking the server (P6 stage 1 r2): taskkill runs
 // as a child process, so a slow taskkill delays nothing else. POSIX kill is a
 // syscall and returns at once.
-function killTreeAsync(child) {
+// `lingerMs` is a test hook only: kill for real, then keep a stand-in "stop
+// command" process alive that long, as a slow taskkill can outlive the CLI.
+function killTreeAsync(child, { lingerMs = 0 } = {}) {
   if (!child || !child.pid) return Promise.resolve({ result: "gone", detail: "no process" });
+  if (lingerMs > 0) {
+    const outcome = killTree(child);
+    return new Promise((resolve) => {
+      const p = spawn(process.execPath, ["-e", `setTimeout(() => {}, ${Number(lingerMs)})`], { stdio: "ignore", windowsHide: true });
+      p.on("error", () => resolve(outcome));
+      p.on("exit", () => resolve(outcome));
+    });
+  }
   if (!IS_WIN) return Promise.resolve(killTree(child));
   return new Promise((resolve) => {
-    let done = false;
-    const finish = (o) => { if (!done) { done = true; clearTimeout(guard); resolve(o); } };
-    let tk;
+    let tk, overdue = false;
     try {
       tk = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
     } catch (e) {
       return resolve(taskkillOutcome(null, e));
     }
-    const guard = setTimeout(() => { try { tk.kill(); } catch { /* gone */ } finish(taskkillOutcome(null)); }, 15000);
-    tk.on("error", (e) => finish(taskkillOutcome(null, e)));
-    tk.on("exit", (code) => finish(taskkillOutcome(code)));
+    // P6 r3: a taskkill that overruns is asked to end, but the outcome is only
+    // settled when taskkill itself has exited -- until then the seat stays
+    // closed, so an old PID's stop command can never overlap a new launch.
+    const guard = setTimeout(() => { overdue = true; try { tk.kill(); } catch { /* gone */ } }, 15000);
+    tk.on("error", (e) => { clearTimeout(guard); resolve(taskkillOutcome(null, e)); });
+    tk.on("exit", (code) => { clearTimeout(guard); resolve(overdue ? taskkillOutcome(null) : taskkillOutcome(code)); });
   });
 }
 
@@ -1032,16 +1043,41 @@ function killTreeAsync(child) {
 // Stop, Stop-everything, the timeout and a stop mark honoured at spawn. The
 // reap deadline starts NOW, when the stop is requested -- not when the kill
 // command finishes -- and the kill itself runs asynchronously.
+// P6 r3: while the stop command for a seat's CLI is still running, that seat
+// does not start a new CLI (room.killsInFlight), whatever the CLI did.
 function terminateChild(child, why) {
   if (!child || child.rtTermination) return child && child.rtTermination;
   const t = child.rtTermination = { why, at: Date.now(), kill: null };
+  const room = child.rtRoom, seat = child.rtSeat;
+  if (room && seat) room.killsInFlight.set(seat, (room.killsInFlight.get(seat) || 0) + 1);
   if (typeof child.rtOnTerminate === "function") child.rtOnTerminate();
-  // Test hook only: pretend the kill command is slow for one room.
-  const slow = TEST_HOOKS && TEST_HOOKS.slowKill && child.rtRoomName === TEST_HOOKS.slowKill.room
-    ? TEST_HOOKS.slowKill.ms : 0;
-  const send = () => killTreeAsync(child).then((o) => { t.kill = o; });
+  // Test hooks only: a kill command that is slow to start (slowKill) or slow
+  // to finish after the CLI is already gone (lingerKill), for one room each.
+  const hook = (name) => (TEST_HOOKS && TEST_HOOKS[name] && child.rtRoomName === TEST_HOOKS[name].room ? TEST_HOOKS[name].ms : 0);
+  const slow = hook("slowKill");
+  const lingerMs = hook("lingerKill");
+  const send = () => killTreeAsync(child, { lingerMs }).then((o) => {
+    t.kill = o;
+    if (room && seat) {
+      const left = (room.killsInFlight.get(seat) || 1) - 1;
+      if (left > 0) room.killsInFlight.set(seat, left); else room.killsInFlight.delete(seat);
+      settleUnreaped(room, seat);
+      broadcast(room, { type: "room", room: roomSummary(room) });
+    }
+  });
   if (slow) setTimeout(send, slow); else send();
   return t;
+}
+// An unreaped seat is cleared only when its CLI has closed AND no stop
+// command for it is still running (P6 r3).
+function settleUnreaped(room, seat) {
+  const u = room.unreaped.get(seat);
+  if (!u || !u.closed || room.killsInFlight.get(seat)) return;
+  room.unreaped.delete(seat);
+  appendEntry(room, { kind: "system", author: "system",
+    text: `${seat}'s earlier CLI has now exited and closed its output; ${seat} can start again. ` +
+      "(Parley cannot see a process that closed its output and kept running.)",
+    meta: { notice: "reap-confirmed", seat } });
 }
 const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_DEADLINE_MS;
 
@@ -1049,6 +1085,9 @@ const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_D
 // until it is (P6 stage 1). Cleared automatically when that process's pipes
 // finally close.
 function unreapedReason(room, seat) {
+  if (room && room.killsInFlight && room.killsInFlight.get(seat)) {
+    return `${seat} cannot start yet: Parley's stop command for its previous CLI is still running.`;
+  }
   const u = room && room.unreaped && room.unreaped.get(seat);
   return u ? `${seat} cannot start yet: its previous CLI (stopped at ${new Date(u.since).toLocaleTimeString()}) ` +
     "has not been confirmed to have exited and closed its output. End it in Task Manager if it does not finish." : null;
@@ -1067,6 +1106,14 @@ function assertNoUnreaped(room) {
     throw Object.assign(new Error(`${seats.join(" and ")}'s earlier CLI has not been confirmed to have exited — ` +
       "end it in Task Manager first"), { status: 409 });
   }
+}
+// P6 r3: a stop command for this seat's previous CLI that is about to finish
+// is waited for briefly (a normal taskkill takes well under a second); one
+// that is still running after that keeps the seat closed (assertSeatReaped).
+const STOP_COMMAND_GRACE_MS = 3000;
+async function awaitStopCommands(room, seat) {
+  const until = Date.now() + STOP_COMMAND_GRACE_MS;
+  while (room.killsInFlight.get(seat) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
 }
 function assertSeatReaped(room, seat) {
   const why = unreapedReason(room, seat);
@@ -1141,6 +1188,7 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
     }
     child.rtProcessGroup = !IS_WIN;
     child.rtRoomName = room ? room.name : null;
+    if (room && agent) { child.rtRoom = room; child.rtSeat = agent; } // P6 r3: kill bookkeeping
     const launchMode = room ? room.cfg.mode : null; // P6 r2: a Work process keeps Work rights
     if (room && agent) room.procs.set(agent, child);
     if (run) {
@@ -1213,11 +1261,8 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
         // Confirmed after all: the process and every pipe holder are gone.
         const u = room && agent && room.unreaped.get(agent);
         if (u && u.child === child) {
-          room.unreaped.delete(agent);
-          appendEntry(room, { kind: "system", author: "system",
-            text: `${agent}'s earlier CLI has now exited and closed its output; ${agent} can start again. ` +
-              "(Parley cannot see a process that closed its output and kept running.)",
-            meta: { notice: "reap-confirmed", seat: agent } });
+          u.closed = true;
+          settleUnreaped(room, agent); // waits for the stop command too (P6 r3)
           broadcast(room, { type: "room", room: roomSummary(room) });
         }
         return;
@@ -1619,6 +1664,7 @@ function codexItemLabel(item) {
 /** Claude Code CLI: print mode + stream-json for live partial text. */
 async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
@@ -1752,6 +1798,7 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 /** Codex CLI: exec mode + JSONL events; final text via --output-last-message. */
 async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onActivity, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
@@ -1913,6 +1960,7 @@ function effectiveGeminiApprovalMode(cfg, roomMode) {
  */
 async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
   const protectedTurn = !!(discussion || readOnly);
   const sess = room.state.agents[seat].sessionRef;
@@ -2282,7 +2330,8 @@ function loadRoom(name, seatChoice, create = false) {
     // fence. See applyAdapterSession.
     cfgEpoch: {},
     busy: new Map(),      // agent -> { startedAt, runId }
-    unreaped: new Map(),  // seat -> { pid, since, exited, child } (P6 stage 1)
+    unreaped: new Map(),  // seat -> { pid, since, exited, mode, closed, child } (P6 stage 1)
+    killsInFlight: new Map(), // seat -> stop commands still running (P6 r3)
     streams: new Map(),   // agent -> coalesced live-reply state, see streamText
     // agent -> Set<resolve>. Hops, causal returns, catch-up returns and pair
     // steps used to poll for a free seat on 150/500ms timers, adding up to half
@@ -3009,6 +3058,8 @@ function roomSummary(room) {
     busy: [...room.busy.keys()],
     // P6 stage 1: Stop was asked for and the process is not confirmed gone yet.
     stopping: [...room.runs.values()].filter((r) => r.stopRequested && room.busy.has(r.agent)).map((r) => r.agent),
+    // P6 r3: seats whose stop command (taskkill) has not finished yet.
+    stopCommands: [...(room.killsInFlight || new Map()).keys()],
     // Seats whose last process could not be confirmed gone; they will not start.
     unreaped: Object.fromEntries([...(room.unreaped || new Map())].map(([seat, u]) =>
       [seat, { since: u.since, exited: !!u.exited, mode: u.mode || null }])),

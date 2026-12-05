@@ -24,4 +24,6 @@ globalThis.__parleyTestHooks = Object.freeze({
   // P6 r2: make the kill command slow for one named room, to show the deadline
   // runs from the stop request and the server keeps answering meanwhile.
   slowKill: Object.freeze({ room: "p6slowkill", ms: 7000 }),
+  // P6 r3: the CLI is killed at once but the stop command keeps running 6 s.
+  lingerKill: Object.freeze({ room: "p6killorder", ms: 6000 }),
 });

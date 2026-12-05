@@ -2065,6 +2065,7 @@ function applySummary(s) {
       if ((s.stopping || []).includes(a)) bits.push("stopping…");
       else if (s.busy.includes(a)) bits.push("typing…");
       if (s.unreaped && s.unreaped[a]) bits.push("stop not confirmed");
+      else if ((s.stopCommands || []).includes(a) && !s.busy.includes(a)) bits.push("finishing stop…");
       if (ag.catchUp && !s.busy.includes(a)) bits.push("catch-up queued");
       // Held is a subset of pending, never an addend — "3 held · 14 pending"
       // means 3 of those 14 are messages the user addressed to this seat.

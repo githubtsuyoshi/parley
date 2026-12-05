@@ -5594,10 +5594,49 @@ async function main() {
     const d = await idle(name, 20000);
     ok("P6 r2: Stop during the codex --version probe ends it and launches no model call",
       probeSeen && freed !== null && freed - asked < 5000 && w.runs() === 0 &&
-      d.entries.some((e) => e.kind === "system" && /codex was stopped by you/.test(e.text || "")) &&
+      // r3: the probe's own exit was confirmed, not merely given up on.
+      d.entries.some((e) => e.kind === "system" && /codex was stopped by you — the CLI exited and closed its output/.test(e.text || "")) &&
+      !d.entries.some((e) => e.meta && e.meta.notice === "reap-failed") &&
+      !(d.room.unreaped && d.room.unreaped.codex) &&
       !d.entries.some((e) => e.author === "codex" && /P6VERSIONSHOULDNOTRUN/.test(e.text || "")),
       JSON.stringify({ probeSeen, freedAfterMs: freed && freed - asked, runs: w.runs(),
         system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
+  {
+    // r3: the CLI is killed and closes at once, but the stop command keeps
+    // running (test hook: 6 s for this room). The seat must not start a new
+    // CLI until the stop command itself has exited.
+    const name = "p6killorder";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6ORDERSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const freed = await freeWithin(name, "claude", 3000);
+    const mid = (await room(name)).room;
+    await say(name, "@claude SAY:P6ORDERBLOCKEDSHOULDNOTRUN");
+    let d = await idle(name, 20000);
+    const blockedAt = Date.now();
+    ok("P6 r3: the CLI closing first releases the turn but not the seat",
+      freed !== null && freed - asked < 3000 && (mid.stopCommands || []).includes("claude") &&
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — the CLI exited and closed its output/.test(e.text || "")),
+      JSON.stringify({ freedAfterMs: freed && freed - asked, stopCommands: mid.stopCommands }));
+    ok("P6 r3: a new CLI for that seat is refused while its stop command still runs",
+      blockedAt - asked < 6000 &&
+      d.entries.some((e) => e.kind === "system" && /claude cannot start yet: Parley's stop command for its previous CLI is still running/.test(e.text || "")) &&
+      !d.entries.some((e) => e.author === "claude" && e.text === "P6ORDERBLOCKEDSHOULDNOTRUN"),
+      JSON.stringify({ blockedAfterMs: blockedAt - asked, system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    await waitRoom(name, (x) => !(x.room.stopCommands || []).includes("claude"), "the stop command to exit", 15000);
+    const doneAt = Date.now();
+    await say(name, "@claude SAY:P6ORDERRUNSAGAIN");
+    d = await idle(name, 20000);
+    ok("P6 r3: once the stop command has exited the seat starts again",
+      doneAt - asked >= 5500 && d.entries.some((e) => e.author === "claude" && e.text === "P6ORDERRUNSAGAIN"),
+      JSON.stringify({ doneAfterMs: doneAt - asked }));
   }
 
   // An explicit API-billing room passes keys through and skips the check.
