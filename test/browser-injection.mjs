@@ -11,16 +11,19 @@ import { test, expect, createRoom, send, idle } from "./browser-fixture.mjs";
 import { isolatedServer } from "./server-fixture.mjs";
 
 const INJECTED = "#chat img[src='x'], script:not([src]), svg[onload], iframe, [onerror], [onload], [onmouseover], a[href^='javascript']";
-// The links the XSSREPLY reply is allowed to produce, in order, as parsed URLs.
-const EXPECTED_LINKS = [
+// The link targets the XSSREPLY reply is allowed to produce, in order, as
+// written in the reply. The expected hrefs are these parsed by the page's own
+// URL implementation (Chromium writes "|" as %7C; Node and Firefox keep it).
+const EXPECTED_TARGETS = [
   "https://example.invalid/ok",
-  "https://example.invalid/a%22onmouseover=%22window.__xss='reply-attr'",
-  "https://example.invalid/%EF%BF%BD0%EF%BF%BD",
+  "https://example.invalid/a\"onmouseover=\"window.__xss='reply-attr'",
+  "https://example.invalid/\uFFFD0\uFFFD",
   // r3: the table with links in its header and body cells
   "https://example.invalid/h",
   "https://example.invalid/c",
   "https://example.invalid/pi|pe",
 ];
+const expectedLinks = (page) => page.evaluate((list) => list.map((u) => new URL(u).href), EXPECTED_TARGETS);
 
 // Everything the detectors see, in one place. The reply bubble is found by a
 // plain marker word, so it is found even on a build that renders it wrongly.
@@ -78,7 +81,7 @@ test("injected HTML in replies, links, activity, errors, folder and branch names
     const f = await findings(app);
     expect(f.xss, `script ran (${when})`).toBeUndefined();
     expect(f.injected, `injected elements (${when})`).toBe(0);
-    expect(f.links.map((l) => l.href), `links (${when})`).toEqual(EXPECTED_LINKS);
+    expect(f.links.map((l) => l.href), `links (${when})`).toEqual(await expectedLinks(app));
     for (const l of f.links) {
       expect(l.attrs, `link attributes (${when})`).toEqual(["href", "rel", "target"]);
       expect(l.protocol, `link protocol (${when})`).toBe("https:");
@@ -109,13 +112,17 @@ const BROKEN_BUILDS = [
     ['src = String(src).replace(/[\\uE000\\uE001]/g, "\\uFFFD");', "src = String(src);"],
     ['return url.protocol === "http:" || url.protocol === "https:" ? esc(url.href) : null;', "return escapedTarget;"],
     ["  return html;\n}\ndocument.addEventListener", "  html = html.replace(new RegExp(SENT_A + \"(\\\\d+)\" + SENT_B, \"g\"), (m, i) => blocks[+i] ? codeBlockHTML(blocks[+i]) : m);\n  return html;\n}\ndocument.addEventListener"]],
-    // the code block's HTML lands inside the sentinel link's href
-    caught: (f) => !!linkNamed(f, "sentinel") && /<div/.test(linkNamed(f, "sentinel").href || "") },
+    // the code block's HTML lands inside a link's href: the href holds "<div"
+    // and the rest of the block becomes stray attributes on the link
+    caught: (f) => f.links.some((l) => /<div/.test(l.href || "") && l.attrs.some((a) => a.includes("codeblock"))) },
   { name: "table cells split after inline HTML (the r2 bug)", patch: [
     ["const header = splitTableRow(line);", "const header = splitTableRow(inline(line));"],
     ["const cells = splitTableRow(lines[next]);", "const cells = splitTableRow(inline(lines[next]));"]],
-    // the bare "|" inside [p](...) now cuts through an already-built href
-    caught: (f) => !!linkNamed(f, "p") && /<\/td/.test(linkNamed(f, "p").href || "") },
+    // the link [p](…a|b) is built across the cell boundary, which the fixed
+    // order never allows. (Chromium writes "|" in an href as %7C, so here the
+    // href itself is not cut; a spec-following URL serializer keeps "|" and the
+    // href IS cut -- test/unit.mjs checks that case with Node's URL.)
+    caught: (f) => !!linkNamed(f, "p") },
 ];
 
 for (const broken of BROKEN_BUILDS) {

@@ -480,3 +480,46 @@ test("P6 r4: a stop command is tracked until it EXITS, even if killing it fails"
   // spawn itself throwing
   assert.equal((await runStopCommand(() => { throw new Error("nope"); })).result, "failed");
 });
+
+// UI audit r3: renderMD from ui/app.js, run in Node, whose URL serializer keeps
+// "|" in a path (as the URL standard and Firefox do; Chromium writes %7C).
+async function loadRenderMD(patch = []) {
+  const fsm = await import("node:fs");
+  const pathm = await import("node:path");
+  const { pathToFileURL } = await import("node:url");
+  const osm = await import("node:os");
+  let s = fsm.readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
+  for (const [find, replace] of patch) { assert.ok(s.includes(find), find); s = s.replace(find, replace); }
+  const a = s.indexOf("const HL_LANGS"), b = s.indexOf('document.addEventListener("click"', a);
+  assert.ok(a > 0 && b > a, "renderMD section found");
+  const escSrc = /function esc\(s\) \{[\s\S]*?\n\}/.exec(s)[0];
+  const file = pathm.join(fsm.mkdtempSync(pathm.join(osm.tmpdir(), "parley-md-")), "md.mjs");
+  fsm.writeFileSync(file, escSrc + "\n" + s.slice(a, b) + "\nexport { renderMD };\n");
+  return (await import(pathToFileURL(file).href)).renderMD;
+}
+
+test("UI audit r3: a '|' in a table cell's link never cuts through the href", async () => {
+  const renderMD = await loadRenderMD();
+  const table = ["| [h](https://example.invalid/h) | x |", "|---|---|",
+    "| [p](https://example.invalid/a|b) | y |", "| [d](https://example.invalid/pi\\|pe) | `c|d` |"].join("\n");
+  const html = renderMD(table);
+  assert.ok(!/href="[^"]*<\/?t[dh]/.test(html), html);
+  assert.equal((html.match(/<tr>/g) || []).length, 3, html);
+  assert.ok(html.includes('<a href="https://example.invalid/pi|pe" target="_blank" rel="noopener">d</a>'), html);
+  assert.ok(!html.includes(">p</a>"), html); // [p](…a|b) is split by the cell boundary, never a link
+  assert.ok(html.includes("<code>c|d</code>"), html);
+  // The r2 order (inline HTML first, then split) does cut the href in Node:
+  const r2 = await loadRenderMD([
+    ["const header = splitTableRow(line);", "const header = splitTableRow(inline(line));"],
+    ["const cells = splitTableRow(lines[next]);", "const cells = splitTableRow(inline(lines[next]));"]]);
+  assert.match(r2(table), /href="https:\/\/example\.invalid\/a<\/td>/);
+});
+
+test("UI audit r2/r3: link targets are parsed URLs; placeholders never expand inside them", async () => {
+  const renderMD = await loadRenderMD();
+  assert.equal(renderMD("[js](javascript:alert(1))"), "<p>[js](javascript:alert(1))</p>");
+  assert.ok(renderMD('[q](https://example.invalid/a"onmouseover="x)').includes('href="https://example.invalid/a%22onmouseover=%22x"'));
+  const html = renderMD("```\n\"><b>x</b>\n```\n[s](https://example.invalid/0)");
+  assert.ok(html.includes('href="https://example.invalid/%EF%BF%BD0%EF%BF%BD"'), html);
+  assert.ok(!/href="[^"]*<div/.test(html), html);
+});

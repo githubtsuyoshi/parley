@@ -100,8 +100,14 @@ controls become markup or script in the Parley page?
 - **Broken builds are caught for their own reason**, on a reply that was found
   (located by a plain marker word): escaping removed -> elements inside the
   reply; unparsed target -> the "attr" link gains an `onmouseover` attribute;
-  r1 placeholder bug -> the "sentinel" link's href contains `<div`; r2 table bug
-  (restored as a fourth case) -> the "p" link's href contains `</td`.
+  r1 placeholder bug -> a link's href contains `<div` and the code block became
+  stray attributes on it; r2 table bug (a fourth case) -> the link `[p](…a|b)`
+  is built across the cell boundary.
+- **Browser difference found while testing:** Chromium serializes `|` in a URL
+  path as `%7C`, so in Chromium the r2 table bug did not cut the href; the URL
+  standard (and Node, and Firefox) keep `|`, where it does. `test/unit.mjs`
+  therefore also runs `renderMD` from `ui/app.js` under Node's URL and checks
+  that no href is cut — and that the r2 order would cut it there.
 
 ## Residual notes
 
