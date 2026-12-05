@@ -505,6 +505,7 @@ if (after("HOPRESULT:")) {
     "| [h](https://example.invalid/h) | tblmark |", "|---|---|",
     "| [c](https://example.invalid/c) | [d](https://example.invalid/pi\\|pe) |",
     "| [p](https://example.invalid/a|b) | x |",
+    "", // ends this table before the next one starts
     "| a <img src=x onerror=window.__xss='reply-th'> | b |", "|---|---|", "| <iframe srcdoc='<script>parent.__xss=1</script>'></iframe> | c |",
     "> quote <img src=x onerror=window.__xss='reply-quote'>",
     "- item <img src=x onerror=window.__xss='reply-li'>",
