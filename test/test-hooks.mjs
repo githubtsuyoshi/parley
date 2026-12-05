@@ -20,6 +20,9 @@ globalThis.__parleyTestHooks = Object.freeze({
   claudeManagedSettings: path.join(os.tmpdir(), `parley-test-no-claude-managed-${process.pid}`, "managed-settings.json"),
   // Hardening P6 stage 1: a shorter "stop requested -> reap failed" deadline,
   // so a test can watch it pass (PARLEY_TEST_REAP_DEADLINE_MS, default 4 s).
+  // UI audit r2: [[find, replace], ...] applied to the served /ui/app.js, so a
+  // test can prove the injection detectors fail on a deliberately broken build.
+  uiPatch: process.env.PARLEY_TEST_UI_PATCH ? JSON.parse(process.env.PARLEY_TEST_UI_PATCH) : null,
   reapDeadlineMs: Number(process.env.PARLEY_TEST_REAP_DEADLINE_MS) || 4000,
   // P6 r2: make the kill command slow for one named room, to show the deadline
   // runs from the stop request and the server keeps answering meanwhile.

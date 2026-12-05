@@ -697,6 +697,17 @@ function claudeTalkConflict(cfg) {
 // `node --import test/test-hooks.mjs`, can substitute the list and the
 // config file, through globalThis.__parleyTestHooks.
 const TEST_HOOKS = globalThis.__parleyTestHooks || null;
+// Test hook only (UI audit r2): serve a deliberately broken app.js so the
+// browser injection test can show that its detectors catch a real slip.
+if (TEST_HOOKS && Array.isArray(TEST_HOOKS.uiPatch)) {
+  const asset = UI_SNAPSHOT.assets.get("/ui/app.js");
+  let text = asset.body.toString("utf8");
+  for (const [find, replace] of TEST_HOOKS.uiPatch) {
+    if (!text.includes(find)) throw new Error(`test uiPatch: "${find}" not found in app.js`);
+    text = text.replace(find, replace);
+  }
+  asset.body = Buffer.from(text, "utf8");
+}
 const CODEX_TALK_RESUME_VERIFIED = (TEST_HOOKS && TEST_HOOKS.codexTalkResumeVerified) || VERIFIED_CODEX_TALK_RESUME;
 function codexConfigFile() {
   if (TEST_HOOKS && TEST_HOOKS.codexConfigFile) return TEST_HOOKS.codexConfigFile;

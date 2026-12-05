@@ -360,7 +360,6 @@ function highlightCode(escaped, lang) {
 // sentinels so no other rule can touch their contents.
 const SENT_A = "", SENT_B = "";
 const SENT_LINE = new RegExp("^" + SENT_A + "(\\d+)" + SENT_B + "$");
-const SENT_ANY = new RegExp(SENT_A + "(\\d+)" + SENT_B, "g");
 function splitTableRow(line) {
   let text = line.trim();
   if (!text.includes("|")) return null;
@@ -393,17 +392,40 @@ function tableAlignments(line, columns) {
   if (!cells || cells.length !== columns || !cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
   return cells.map((cell) => cell.startsWith(":") && cell.endsWith(":") ? "center" : cell.endsWith(":") ? "right" : "left");
 }
+// UI audit r2: a link target is checked as a URL, not as text. The match runs
+// on escaped text, so undo the escaping first, parse it, accept only http(s),
+// and write back the parser's own serialization, escaped for the attribute.
+const unesc = (s) => String(s).replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+function safeLinkHref(escapedTarget) {
+  let url;
+  try { url = new URL(unesc(escapedTarget)); } catch { return null; }
+  return url.protocol === "http:" || url.protocol === "https:" ? esc(url.href) : null;
+}
+function codeBlockHTML(b) {
+  return `<div class="codeblock"><div class="cb-head"><span>${esc(b.lang || "code")}</span>` +
+    `<button class="cb-copy">copy</button></div><pre><code>` +
+    `${highlightCode(esc(b.code.replace(/\n$/, "")), b.lang)}</code></pre></div>`;
+}
 function renderMD(src) {
   const blocks = [];
-  src = String(src).replace(/```([\w+-]*)\r?\n([\s\S]*?)```/g, (m, lang, code) => {
+  // UI audit r2: the code-block placeholders are private-use characters, so a
+  // message could contain them too. Neutralise any in the input first, put
+  // each placeholder on a line of its own, and expand it only where a whole
+  // line is a placeholder -- never by a search-and-replace over finished HTML,
+  // which used to reach inside a link's href.
+  src = String(src).replace(/[\uE000\uE001]/g, "\uFFFD");
+  src = src.replace(/```([\w+-]*)\r?\n([\s\S]*?)```/g, (m, lang, code) => {
     blocks.push({ lang, code });
-    return SENT_A + (blocks.length - 1) + SENT_B;
+    return "\n" + SENT_A + (blocks.length - 1) + SENT_B + "\n";
   });
   let t = esc(src);
   t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   t = t.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
-  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, label, target) => {
+    const href = safeLinkHref(target);
+    return href ? `<a href="${href}" target="_blank" rel="noopener">${label}</a>` : m;
+  });
 
   const lines = t.split(/\r?\n/);
   let html = "", para = [], list = null, listGap = false; // list: {type, start, items}
@@ -427,7 +449,13 @@ function renderMD(src) {
     const raw = lines[lineIndex];
     const line = raw.trimEnd();
     let m;
-    if (SENT_LINE.test(line.trim())) { flushPara(); flushList(); html += line.trim(); continue; }
+    const sent = SENT_LINE.exec(line.trim());
+    if (sent) {
+      flushPara(); flushList();
+      const b = blocks[+sent[1]];
+      if (b) html += codeBlockHTML(b);
+      continue;
+    }
     if (!line.trim()) { flushPara(); if (list) listGap = true; else flushList(); continue; }
     const header = splitTableRow(line);
     const alignments = header && lineIndex + 1 < lines.length
@@ -466,13 +494,6 @@ function renderMD(src) {
   }
   flushPara(); flushList();
 
-  html = html.replace(SENT_ANY, (m, i) => {
-    const b = blocks[+i];
-    if (!b) return m;
-    return `<div class="codeblock"><div class="cb-head"><span>${esc(b.lang || "code")}</span>` +
-      `<button class="cb-copy">copy</button></div><pre><code>` +
-      `${highlightCode(esc(b.code.replace(/\n$/, "")), b.lang)}</code></pre></div>`;
-  });
   return html;
 }
 document.addEventListener("click", (e) => {

@@ -61,12 +61,35 @@ controls become markup or script in the Parley page?
   would show up there) and on any unexpected request (an `<img src=x>` that got
   created would request `/x`).
 
+## r2 (Codex review of r1)
+
+- **Fixed — code-block placeholders reached inside link targets.** r1 expanded
+  the private-use placeholders by a search-and-replace over the finished HTML.
+  A message could contain the placeholder characters itself, including inside a
+  link target, so a code block's HTML (with its `"` quotes) was written into
+  `href="…"` and broke the attribute. The r1 write-up wrongly called this
+  cosmetic. Now: placeholder characters in the input become U+FFFD first; each
+  code block's placeholder stands on a line of its own and is expanded only
+  where a whole line is a placeholder; there is no replace over finished HTML.
+- **Fixed — link targets are parsed, not pattern-matched.** The target is
+  unescaped, parsed with `URL`, accepted only for `http:`/`https:`, and written
+  back as the parser's own serialization, escaped for the attribute.
+- **Test strengthened.** The fake reply now contains inputs that do become
+  links (a quote-breaking target without spaces, a placeholder in a target);
+  the test checks the exact list of link targets, that each link has only
+  `href`, `rel`, `target`, its protocol, and that no markup sits inside a link;
+  and that each hostile route (reply, stderr, activity path, branch, folder
+  name) actually reached the page — live and after reload.
+- **Detectors proven against broken builds.** A test hook serves a patched
+  `app.js`; three cases (markdown escaping removed; link target written back
+  unparsed; the r1 placeholder expansion restored) must each be caught by the
+  same detectors, in CI.
+
 ## Residual notes
 
-- `renderMD` uses two private-use characters as code-block placeholders. A reply
-  containing them can make a code block's (escaped) contents appear in another
-  place — cosmetic, not an injection.
 - `style-src 'unsafe-inline'` remains; CSS injection would need an unescaped
   attribute, which the review did not find.
-- This is a review of the current code; new UI code needs the same discipline
-  (escape at the point of building HTML, or use `textContent`).
+- Attachment names, the settings dialog and the queue popover are covered by
+  the static review only (no live hostile input).
+- New UI code needs the same discipline (escape at the point of building HTML,
+  or use `textContent`).

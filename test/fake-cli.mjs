@@ -492,7 +492,12 @@ if (after("HOPRESULT:")) {
     "\"><svg onload=window.__xss='reply-svg'>",
     "# heading <img src=x onerror=window.__xss='reply-h1'>",
     "**bold <img src=x onerror=window.__xss='reply-bold'>** and `code <b onmouseover=window.__xss='reply-code'>x</b>`",
-    "[js link](javascript:window.__xss='reply-js') [quote link](https://example.invalid/\" onmouseover=\"window.__xss='reply-attr')",
+    "[js link](javascript:window.__xss='reply-js') [spaced link](https://example.invalid/\" onmouseover=\"window.__xss='reply-space')",
+    // r2: inputs that DO become links -- the href must be the parsed URL, and a
+    // code-block placeholder in the target must not expand there.
+    "[good](https://example.invalid/ok) [attr](https://example.invalid/a\"onmouseover=\"window.__xss='reply-attr')",
+    "```", "\"><img src=x onerror=window.__xss='reply-sentinel-block'>", "```",
+    "[sentinel](https://example.invalid/\uE0000\uE001) and a bare \uE0000\uE001 placeholder",
     "| a <img src=x onerror=window.__xss='reply-th'> | b |", "|---|---|", "| <iframe srcdoc='<script>parent.__xss=1</script>'></iframe> | c |",
     "> quote <img src=x onerror=window.__xss='reply-quote'>",
     "- item <img src=x onerror=window.__xss='reply-li'>",
