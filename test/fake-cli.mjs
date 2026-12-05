@@ -488,7 +488,7 @@ if (after("HOPRESULT:")) {
 } else if (has("XSSREPLY") || has("XSSWRITE")) {
   // UI injection audit: every line tries a different way out of the text.
   reply = [
-    "plain <img src=x onerror=\"window.__xss='reply-img'\"> and <script>window.__xss='reply-script'</script>",
+    "XSSMARK plain <img src=x onerror=\"window.__xss='reply-img'\"> and <script>window.__xss='reply-script'</script>",
     "\"><svg onload=window.__xss='reply-svg'>",
     "# heading <img src=x onerror=window.__xss='reply-h1'>",
     "**bold <img src=x onerror=window.__xss='reply-bold'>** and `code <b onmouseover=window.__xss='reply-code'>x</b>`",
@@ -498,6 +498,13 @@ if (after("HOPRESULT:")) {
     "[good](https://example.invalid/ok) [attr](https://example.invalid/a\"onmouseover=\"window.__xss='reply-attr')",
     "```", "\"><img src=x onerror=window.__xss='reply-sentinel-block'>", "```",
     "[sentinel](https://example.invalid/\uE0000\uE001) and a bare \uE0000\uE001 placeholder",
+    "",
+    // r3: links inside table cells, header and body; a pipe inside a link
+    // target must not cut the cell (escaped \| stays in the URL; a bare | ends
+    // the cell, so that link is never formed).
+    "| [h](https://example.invalid/h) | tblmark |", "|---|---|",
+    "| [c](https://example.invalid/c) | [d](https://example.invalid/pi\\|pe) |",
+    "| [p](https://example.invalid/a|b) | x |",
     "| a <img src=x onerror=window.__xss='reply-th'> | b |", "|---|---|", "| <iframe srcdoc='<script>parent.__xss=1</script>'></iframe> | c |",
     "> quote <img src=x onerror=window.__xss='reply-quote'>",
     "- item <img src=x onerror=window.__xss='reply-li'>",

@@ -369,13 +369,11 @@ function splitTableRow(line) {
 
   const cells = [];
   let cell = "", inCode = false;
+  // UI audit r3: cells are split on the escaped MARKDOWN, before any inline
+  // HTML exists, so a "|" can never cut through a link's attribute. A "|"
+  // inside a `code span` stays in its cell.
   for (let i = 0; i < text.length; i++) {
-    if (text.startsWith("<code>", i)) {
-      inCode = true; cell += "<code>"; i += 5; continue;
-    }
-    if (text.startsWith("</code>", i)) {
-      inCode = false; cell += "</code>"; i += 6; continue;
-    }
+    if (text[i] === "`") { inCode = !inCode; cell += "`"; continue; }
     if (text[i] === "\\" && text[i + 1] === "|") {
       cell += "|"; i++; continue;
     }
@@ -418,14 +416,19 @@ function renderMD(src) {
     blocks.push({ lang, code });
     return "\n" + SENT_A + (blocks.length - 1) + SENT_B + "\n";
   });
-  let t = esc(src);
-  t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  t = t.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
-  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, label, target) => {
-    const href = safeLinkHref(target);
-    return href ? `<a href="${href}" target="_blank" rel="noopener">${label}</a>` : m;
-  });
+  const t = esc(src);
+  // UI audit r3: inline markup (code spans, emphasis, links) is rendered per
+  // piece of text AFTER the block structure -- paragraphs, list items,
+  // headings, quotes and table cells -- has been decided, never before.
+  const inline = (x) => {
+    x = x.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    x = x.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    x = x.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
+    return x.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, label, target) => {
+      const href = safeLinkHref(target);
+      return href ? `<a href="${href}" target="_blank" rel="noopener">${label}</a>` : m;
+    });
+  };
 
   const lines = t.split(/\r?\n/);
   let html = "", para = [], list = null, listGap = false; // list: {type, start, items}
@@ -464,7 +467,7 @@ function renderMD(src) {
     if (header && alignments) {
       flushPara(); flushList();
       const cellHTML = (tag, cells) => cells.map((cell, i) =>
-        `<${tag} class="align-${alignments[i]}">${cell}</${tag}>`).join("");
+        `<${tag} class="align-${alignments[i]}">${inline(cell)}</${tag}>`).join("");
       const rows = [];
       let next = lineIndex + 2;
       while (next < lines.length && lines[next].trim()) {
@@ -479,18 +482,18 @@ function renderMD(src) {
       lineIndex = next - 1;
       continue;
     }
-    if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) { flushPara(); flushList(); html += `<h${m[1].length}>${m[2]}</h${m[1].length}>`; continue; }
+    if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) { flushPara(); flushList(); html += `<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`; continue; }
     if (/^(---|\*\*\*|___)$/.test(line.trim())) { flushPara(); flushList(); html += "<hr>"; continue; }
-    if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) { addItem("ul", m[1]); continue; }
-    if ((m = /^\s*(\d+)[.)]\s+(.*)$/.exec(line))) { addItem("ol", m[2], Number(m[1])); continue; }
-    if ((m = /^&gt;\s?(.*)$/.exec(line))) { flushPara(); flushList(); html += "<blockquote>" + m[1] + "</blockquote>"; continue; }
+    if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) { addItem("ul", inline(m[1])); continue; }
+    if ((m = /^\s*(\d+)[.)]\s+(.*)$/.exec(line))) { addItem("ol", inline(m[2]), Number(m[1])); continue; }
+    if ((m = /^&gt;\s?(.*)$/.exec(line))) { flushPara(); flushList(); html += "<blockquote>" + inline(m[1]) + "</blockquote>"; continue; }
     // Wrapped or indented text belongs to the item above it; only an
     // unindented line after a blank one starts something new.
     if (list && list.items.length && (!listGap || /^\s{2,}\S/.test(raw))) {
-      list.items[list.items.length - 1] += (listGap ? "<br><br>" : "<br>") + line.trim();
+      list.items[list.items.length - 1] += (listGap ? "<br><br>" : "<br>") + inline(line.trim());
       listGap = false; continue;
     }
-    flushList(); para.push(line);
+    flushList(); para.push(inline(line));
   }
   flushPara(); flushList();
 

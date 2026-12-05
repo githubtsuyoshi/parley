@@ -85,6 +85,24 @@ controls become markup or script in the Parley page?
   unparsed; the r1 placeholder expansion restored) must each be caught by the
   same detectors, in CI.
 
+## r3 (Codex review of r2)
+
+- **Fixed — table cells were split after inline HTML.** r2 rendered links
+  before splitting table rows on `|`, so a link target containing `|` was cut
+  in the middle of its `href` and table tags landed inside the attribute.
+  Now the block structure (paragraphs, list items, headings, quotes, table
+  cells) is decided on the escaped Markdown first, and inline markup (code
+  spans, emphasis, links) is rendered per piece afterwards. Cell splitting
+  skips `|` inside a `code span`; `\|` stays a literal pipe.
+- **Test:** a table with links in its header and body cells (one target with an
+  escaped `\|`, one with a bare `|` that must end the cell); the browser test
+  checks its shape (2 header cells, two body rows of 2) and the exact link list.
+- **Broken builds are caught for their own reason**, on a reply that was found
+  (located by a plain marker word): escaping removed -> elements inside the
+  reply; unparsed target -> the "attr" link gains an `onmouseover` attribute;
+  r1 placeholder bug -> the "sentinel" link's href contains `<div`; r2 table bug
+  (restored as a fourth case) -> the "p" link's href contains `</td`.
+
 ## Residual notes
 
 - `style-src 'unsafe-inline'` remains; CSS injection would need an unescaped
