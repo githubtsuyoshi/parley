@@ -999,7 +999,7 @@ function entryEl(e) {
     : e.meta && e.meta.lurk ? ' <span style="opacity:.6">· 👂 chimed in</span>'
     : e.meta && e.meta.hop && !(e.meta && e.meta.pair) ? ' <span style="opacity:.6">· ⛓ follow-up</span>' : deferTag));
   const userPair = e.meta && e.meta.pair && typeof e.meta.pair === "object"
-    ? ` · 🔁 pair ×${e.meta.pair.rounds} (${e.meta.pair.worker} works, ${e.meta.pair.reviewer} reviews)` : "";
+    ? ` · 🔁 pair ×${esc(e.meta.pair.rounds)} (${esc(e.meta.pair.worker)} works, ${esc(e.meta.pair.reviewer)} reviews)` : "";
   // An auto-composed "Continue responding to this message." must never read as
   // something the user typed; the quote header above says what it is about, and
   // this says how it got here.
@@ -1628,8 +1628,8 @@ function ensureLive(agent, startedAt, label) {
   div.className = "msg agent " + agent;
   div.dataset.liveAgent = agent;
   div.innerHTML = `<div class="meta"><span class="avatar">${esc(seatAvatar(agent))}</span>` +
-    `<span class="who">${agent.charAt(0).toUpperCase() + agent.slice(1)}</span>` +
-    `<span class="live-label">${label || "is thinking"} <span class="elapsed"></span></span></div>` +
+    `<span class="who">${esc(agent.charAt(0).toUpperCase() + agent.slice(1))}</span>` +
+    `<span class="live-label">${esc(label || "is thinking")} <span class="elapsed"></span></span></div>` +
     `<div class="quote-slot"></div>` +
     `<div class="bubble"><span class="thinking-dots"><i></i><i></i><i></i></span></div>`;
   chat.appendChild(div);
@@ -3232,7 +3232,7 @@ async function refreshRooms() {
       return (p && p.avatar) || String(a)[0].toUpperCase();
     };
     const seatTag = nonDefault
-      ? `<span style="font-size:10px;opacity:.7">${seats.map(rowAvatar).join("+")}</span>`
+      ? `<span style="font-size:10px;opacity:.7">${esc(seats.map(rowAvatar).join("+"))}</span>`
       : "";
     // A row, not one big button: the rename and delete controls have to be real
     // buttons to be reachable by keyboard, and nesting a button inside a button
@@ -3748,7 +3748,7 @@ function mentionCheck() {
   mSel = 0;
   const el = $("mention");
   el.innerHTML = mItems.map((x, i) =>
-    `<button data-i="${i}" class="${i === 0 ? "sel" : ""}"><span class="mdot" style="background:${x.color}"></span>${x.tag}</button>`).join("");
+    `<button data-i="${i}" class="${i === 0 ? "sel" : ""}"><span class="mdot" style="background:${esc(x.color)}"></span>${esc(x.tag)}</button>`).join("");
   el.style.display = "block";
   el.querySelectorAll("button").forEach((b) => { b.onclick = () => pickMention(+b.dataset.i); });
 }

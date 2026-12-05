@@ -7618,10 +7618,12 @@ const server = http.createServer(async (req, res) => {
       // Browser caching is still disabled, while UI_HTML remains pinned to the
       // backend build loaded by this process. Upgrades therefore need a restart
       // instead of silently mixing a new UI with an old runtime.
+      // UI audit: no 'unsafe-inline' for scripts. The page has no inline script
+      // or inline handler, so an escaping slip cannot become a running script.
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, must-revalidate",
-        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",

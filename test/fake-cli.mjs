@@ -77,6 +77,10 @@
  *   SPLITUTF8ERR    fail with a Japanese stderr message cut the same way, whose
  *                   last character is split across the final two writes and
  *                   has no trailing newline (the stream-end flush)
+ *   XSSREPLY        reply with HTML/markdown injection attempts (UI audit)
+ *   XSSWRITE        report a file change whose path is an injection attempt
+ *                   (reported only; nothing is written)
+ *   XSSERR          fail with an injection attempt on stderr
  *   ORPHAN:<ms>     leave a grandchild holding this CLI's stdout/stderr for <ms>,
  *                   out of reach of the tree kill (its parent exits at once, and
  *                   on POSIX it has its own session). The CLI can die and Node's
@@ -481,6 +485,24 @@ if (after("HOPRESULT:")) {
   reply = `@${codexMode ? "claude" : "codex"} PINGPONG`;
 } else if (has("ORDERSTART")) {
   reply = codexMode ? "@claude FROMCODEX" : "@codex FROMCLAUDE";
+} else if (has("XSSREPLY") || has("XSSWRITE")) {
+  // UI injection audit: every line tries a different way out of the text.
+  reply = [
+    "plain <img src=x onerror=\"window.__xss='reply-img'\"> and <script>window.__xss='reply-script'</script>",
+    "\"><svg onload=window.__xss='reply-svg'>",
+    "# heading <img src=x onerror=window.__xss='reply-h1'>",
+    "**bold <img src=x onerror=window.__xss='reply-bold'>** and `code <b onmouseover=window.__xss='reply-code'>x</b>`",
+    "[js link](javascript:window.__xss='reply-js') [quote link](https://example.invalid/\" onmouseover=\"window.__xss='reply-attr')",
+    "| a <img src=x onerror=window.__xss='reply-th'> | b |", "|---|---|", "| <iframe srcdoc='<script>parent.__xss=1</script>'></iframe> | c |",
+    "> quote <img src=x onerror=window.__xss='reply-quote'>",
+    "- item <img src=x onerror=window.__xss='reply-li'>",
+    "```html", "</code></pre><img src=x onerror=window.__xss='reply-codeblock'>", "```",
+    "```<img src=x onerror=window.__xss='reply-lang'>", "x", "```",
+  ].join("\n");
+  if (has("XSSWRITE")) wroteFile = "<img src=x onerror=window.__xss='activity'>.txt";
+} else if (has("XSSERR")) {
+  process.stderr.write("<img src=x onerror=window.__xss='stderr'> <script>window.__xss='stderr-script'</script>\n");
+  process.exit(2);
 } else if (after("WRITE:")) {
   // An obedient agent respects the discussion scope instead of writing.
   if (has("do not modify files", prompt)) {
