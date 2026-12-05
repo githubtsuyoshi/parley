@@ -5566,10 +5566,10 @@ async function main() {
     const del = await api("POST", "/api/room/delete", { room: name });
     const inWindow = Date.now() - t0 < 12000;
     ok("P6 r2: Work->Talk is refused while a Work CLI is unconfirmed",
-      !inWindow || (toTalk.status === 409 && /still running with Work permissions/.test(toTalk.data && toTalk.data.error || "")),
+      inWindow && toTalk.status === 409 && /still running with Work permissions/.test(toTalk.data && toTalk.data.error || ""),
       JSON.stringify({ inWindow, status: toTalk.status, data: toTalk.data }));
     ok("P6 r2: rename and delete are refused while a CLI is unconfirmed",
-      !inWindow || (ren.status === 409 && del.status === 409),
+      inWindow && ren.status === 409 && del.status === 409,
       JSON.stringify({ inWindow, ren: ren.status, del: del.status }));
     await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the orphan to exit", 20000);
     const later = await cfg(name, { mode: "talk" });
