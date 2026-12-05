@@ -21,4 +21,7 @@ globalThis.__parleyTestHooks = Object.freeze({
   // Hardening P6 stage 1: a shorter "stop requested -> reap failed" deadline,
   // so a test can watch it pass (PARLEY_TEST_REAP_DEADLINE_MS, default 4 s).
   reapDeadlineMs: Number(process.env.PARLEY_TEST_REAP_DEADLINE_MS) || 4000,
+  // P6 r2: make the kill command slow for one named room, to show the deadline
+  // runs from the stop request and the server keeps answering meanwhile.
+  slowKill: Object.freeze({ room: "p6slowkill", ms: 7000 }),
 });

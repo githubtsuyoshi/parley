@@ -5444,8 +5444,8 @@ async function main() {
     await sleep(1200);
     await api("POST", "/api/stop", { room: name, agent: "claude" });
     const d = await idle(name, 20000);
-    ok("P6: a clean Stop reports that the process has ended",
-      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — its process has ended/.test(e.text || "")) &&
+    ok("P6: a clean Stop reports that the CLI exited and closed its output",
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — the CLI exited and closed its output/.test(e.text || "")) &&
       !d.entries.some((e) => e.meta && e.meta.notice === "reap-failed"),
       JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
   }
@@ -5475,8 +5475,8 @@ async function main() {
       JSON.stringify({ freedAfterMs: freed && freed - asked }));
     ok("P6: the transcript says the stop could not be confirmed",
       d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && e.meta.seat === "claude" &&
-        /could not confirm it ended: its process exited, but something it started is still holding its output open/.test(e.text || "")) &&
-      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — Parley could not confirm its process ended/.test(e.text || "")) &&
+        /could not confirm the CLI exited and closed its output: the CLI exited, but something it started is still holding its output open/.test(e.text || "")) &&
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — Parley could not confirm the CLI exited and closed its output/.test(e.text || "")) &&
       !d.entries.some((e) => e.author === "claude" && /P6ORPHANSHOULDNOTRUN/.test(e.text || "")),
       JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
     ok("P6: the room summary lists the seat as unreaped", !!(after.unreaped && after.unreaped.claude), JSON.stringify(after.unreaped));
@@ -5485,7 +5485,7 @@ async function main() {
       await say(name, "@claude SAY:P6BLOCKEDSHOULDNOTRUN");
       d = await idle(name, 20000);
       ok("P6: an unreaped seat refuses to start a new turn",
-        d.entries.some((e) => e.kind === "system" && /claude cannot start yet: its previous process/.test(e.text || "")) &&
+        d.entries.some((e) => e.kind === "system" && /claude cannot start yet: its previous CLI/.test(e.text || "")) &&
         !d.entries.some((e) => e.author === "claude" && e.text === "P6BLOCKEDSHOULDNOTRUN"),
         JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
     } else {
@@ -5510,8 +5510,94 @@ async function main() {
     const d = await idle(name, 30000);
     ok("P6: a timed-out CLI whose output stays held is reported, not waited on",
       d.entries.some((e) => e.kind === "system" && /claude timed out after 10s/.test(e.text || "")) &&
-      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /claude was timed out, but Parley could not confirm it ended/.test(e.text || "")),
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /claude was timed out, but Parley could not confirm the CLI exited/.test(e.text || "")),
       JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+
+  {
+    // r2: the deadline runs from the stop REQUEST, even when the kill command
+    // is slow (test hook: 7 s for this room), and the server keeps answering
+    // other seats meanwhile.
+    const name = "p6slowkill";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6SLOWKILLSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1500);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await say(name, "@codex SAY:P6OTHERSEATANSWERS SLEEP:300");
+    const pingStart = Date.now();
+    await room(name);
+    const pingMs = Date.now() - pingStart;
+    const freed = await freeWithin(name, "claude", 9000);
+    let d = await idle(name, 20000);
+    const otherAt = d.entries.find((e) => e.author === "codex" && e.text === "P6OTHERSEATANSWERS");
+    ok("P6 r2: the reap deadline counts from the stop request, not from a slow kill command",
+      freed !== null && freed - asked >= 3500 && freed - asked < 6500,
+      JSON.stringify({ freedAfterMs: freed && freed - asked }));
+    ok("P6 r2: the notice says the stop command had not finished",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /\(the stop command had not finished\)/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P6 r2: while the kill is pending the server answers and the other seat replies",
+      pingMs < 1500 && !!otherAt, JSON.stringify({ pingMs, other: !!otherAt }));
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the delayed kill to land", 15000);
+    d = (await room(name));
+    ok("P6 r2: once the delayed kill lands the CLI is confirmed exited",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-confirmed" && e.meta.seat === "claude"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // r2: an unconfirmed CLI launched in WORK blocks Work->Talk, and any
+    // unconfirmed CLI blocks moving or deleting the room.
+    const name = "p6worktalk";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    const t0 = Date.now();
+    await say(name, "@claude ORPHAN:13000 SLEEP:30000 SAY:P6WORKSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1500);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await waitRoom(name, (x) => !!(x.room.unreaped && x.room.unreaped.claude), "the reap deadline", 10000);
+    const toTalk = await cfg(name, { mode: "talk" });
+    const ren = await api("POST", "/api/room/rename", { room: name, to: "p6worktalk2" });
+    const del = await api("POST", "/api/room/delete", { room: name });
+    const inWindow = Date.now() - t0 < 12000;
+    ok("P6 r2: Work->Talk is refused while a Work CLI is unconfirmed",
+      !inWindow || (toTalk.status === 409 && /still running with Work permissions/.test(toTalk.data && toTalk.data.error || "")),
+      JSON.stringify({ inWindow, status: toTalk.status, data: toTalk.data }));
+    ok("P6 r2: rename and delete are refused while a CLI is unconfirmed",
+      !inWindow || (ren.status === 409 && del.status === 409),
+      JSON.stringify({ inWindow, ren: ren.status, del: del.status }));
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the orphan to exit", 20000);
+    const later = await cfg(name, { mode: "talk" });
+    ok("P6 r2: once confirmed, Work->Talk goes through", later.status === 200, JSON.stringify(later.data));
+  }
+  {
+    // r2 (P5 handoff): Stop while the Codex --version probe runs -> no model call.
+    const w = writeAuthWrapper("p6-version-stop",
+      `process.env.FAKE_VERSION_DELAY_MS = "8000";\nprocess.env.FAKE_VERSION_STARTED_FILE = ${JSON.stringify(path.join(ROOT, "p6-version-started"))};\n`);
+    const name = "p6versionstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false, command: w.file } } });
+    await say(name, "@codex SAY:P6VERSIONSHOULDNOTRUN");
+    const started = path.join(ROOT, "p6-version-started");
+    const until = Date.now() + 10000;
+    while (!fs.existsSync(started) && Date.now() < until) await sleep(50);
+    const probeSeen = fs.existsSync(started);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "codex" });
+    const freed = await freeWithin(name, "codex", 5000);
+    const d = await idle(name, 20000);
+    ok("P6 r2: Stop during the codex --version probe ends it and launches no model call",
+      probeSeen && freed !== null && freed - asked < 5000 && w.runs() === 0 &&
+      d.entries.some((e) => e.kind === "system" && /codex was stopped by you/.test(e.text || "")) &&
+      !d.entries.some((e) => e.author === "codex" && /P6VERSIONSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify({ probeSeen, freedAfterMs: freed && freed - asked, runs: w.runs(),
+        system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
   }
 
   // An explicit API-billing room passes keys through and skips the check.

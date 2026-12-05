@@ -409,7 +409,9 @@ test("P6 stage 1: kill results are read, not assumed", async () => {
   assert.equal(posixKillOutcome(Object.assign(new Error("x"), { code: "EPERM" })).result, "failed");
   assert.ok(REAP_DEADLINE_MS >= 5000);
   const held = reapFailedText("alpha", { why: "stop", exited: true, kill: { result: "sent" } });
-  assert.match(held, /^alpha was stopped, but Parley could not confirm it ended: its process exited, but something it started/);
+  assert.match(held, /^alpha was stopped, but Parley could not confirm the CLI exited and closed its output: the CLI exited, but something it started/);
+  assert.match(reapFailedText("alpha", { why: "stop", exited: false, kill: null }), /\(the stop command had not finished\)/);
+  assert.ok(!/restart/i.test(held), held);
   const refused = reapFailedText("alpha", { why: "timeout", exited: false, kill: taskkillOutcome(5) });
-  assert.match(refused, /^alpha was timed out, .*its process did not exit \(taskkill exited with status 5\)/);
+  assert.match(refused, /^alpha was timed out, .*the CLI did not exit \(taskkill exited with status 5\)/);
 });

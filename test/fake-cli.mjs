@@ -91,6 +91,9 @@ const argv = process.argv.slice(2);
 // Hardening P3: Parley asks `codex --version` before resuming in Talk.
 // FAKE_CODEX_VERSION lets a wrapper script pose as an unverified version.
 if (argv.length === 1 && argv[0] === "--version") {
+  // P6 r2: a slow probe, with a marker when it starts, so a test can Stop it.
+  if (process.env.FAKE_VERSION_STARTED_FILE) fs.writeFileSync(process.env.FAKE_VERSION_STARTED_FILE, "started\n");
+  if (Number(process.env.FAKE_VERSION_DELAY_MS) > 0) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_VERSION_DELAY_MS)));
   process.stdout.write((process.env.FAKE_CODEX_VERSION || "codex-cli 0.0.0-fake") + "\n");
   process.exit(0);
 }

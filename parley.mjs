@@ -1007,14 +1007,41 @@ function killTree(child) {
   }
 }
 
-// Ask a CLI to stop, once, and start runCli's reap deadline (P6 stage 1).
-// Every kill path goes through here: Stop, Stop-everything, the timeout and
-// a stop mark honoured at spawn.
+// The same request without blocking the server (P6 stage 1 r2): taskkill runs
+// as a child process, so a slow taskkill delays nothing else. POSIX kill is a
+// syscall and returns at once.
+function killTreeAsync(child) {
+  if (!child || !child.pid) return Promise.resolve({ result: "gone", detail: "no process" });
+  if (!IS_WIN) return Promise.resolve(killTree(child));
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (o) => { if (!done) { done = true; clearTimeout(guard); resolve(o); } };
+    let tk;
+    try {
+      tk = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+    } catch (e) {
+      return resolve(taskkillOutcome(null, e));
+    }
+    const guard = setTimeout(() => { try { tk.kill(); } catch { /* gone */ } finish(taskkillOutcome(null)); }, 15000);
+    tk.on("error", (e) => finish(taskkillOutcome(null, e)));
+    tk.on("exit", (code) => finish(taskkillOutcome(code)));
+  });
+}
+
+// Ask a CLI to stop, once (P6 stage 1). Every kill path goes through here:
+// Stop, Stop-everything, the timeout and a stop mark honoured at spawn. The
+// reap deadline starts NOW, when the stop is requested -- not when the kill
+// command finishes -- and the kill itself runs asynchronously.
 function terminateChild(child, why) {
   if (!child || child.rtTermination) return child && child.rtTermination;
-  child.rtTermination = { why, at: Date.now(), kill: killTree(child) };
+  const t = child.rtTermination = { why, at: Date.now(), kill: null };
   if (typeof child.rtOnTerminate === "function") child.rtOnTerminate();
-  return child.rtTermination;
+  // Test hook only: pretend the kill command is slow for one room.
+  const slow = TEST_HOOKS && TEST_HOOKS.slowKill && child.rtRoomName === TEST_HOOKS.slowKill.room
+    ? TEST_HOOKS.slowKill.ms : 0;
+  const send = () => killTreeAsync(child).then((o) => { t.kill = o; });
+  if (slow) setTimeout(send, slow); else send();
+  return t;
 }
 const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_DEADLINE_MS;
 
@@ -1023,14 +1050,23 @@ const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_D
 // finally close.
 function unreapedReason(room, seat) {
   const u = room && room.unreaped && room.unreaped.get(seat);
-  return u ? `${seat} cannot start yet: its previous process (stopped at ${new Date(u.since).toLocaleTimeString()}) ` +
-    "has not been confirmed gone. End it in Task Manager, or restart Parley." : null;
+  return u ? `${seat} cannot start yet: its previous CLI (stopped at ${new Date(u.since).toLocaleTimeString()}) ` +
+    "has not been confirmed to have exited and closed its output. End it in Task Manager if it does not finish." : null;
 }
 // P6 stage 1: the stop notice says whether the exit was confirmed.
 function stoppedMessage(seat, r) {
   return r && r.reapFailed
-    ? `${seat} was stopped by you — Parley could not confirm its process ended`
-    : `${seat} was stopped by you — its process has ended`;
+    ? `${seat} was stopped by you — Parley could not confirm the CLI exited and closed its output`
+    : `${seat} was stopped by you — the CLI exited and closed its output`;
+}
+// Moving or deleting the room's folder under a CLI that may still be running
+// in it is refused too (P6 r2).
+function assertNoUnreaped(room) {
+  const seats = [...(room.unreaped || new Map()).keys()];
+  if (seats.length) {
+    throw Object.assign(new Error(`${seats.join(" and ")}'s earlier CLI has not been confirmed to have exited — ` +
+      "end it in Task Manager first"), { status: 409 });
+  }
 }
 function assertSeatReaped(room, seat) {
   const why = unreapedReason(room, seat);
@@ -1104,6 +1140,8 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
       });
     }
     child.rtProcessGroup = !IS_WIN;
+    child.rtRoomName = room ? room.name : null;
+    const launchMode = room ? room.cfg.mode : null; // P6 r2: a Work process keeps Work rights
     if (room && agent) room.procs.set(agent, child);
     if (run) {
       run.child = child;
@@ -1141,7 +1179,7 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
       if (room && agent) {
         if (room.procs.get(agent) === child) room.procs.delete(agent);
         if (run && run.child === child) run.child = null;
-        room.unreaped.set(agent, { pid: child.pid, since: t.at || Date.now(), exited, child });
+        room.unreaped.set(agent, { pid: child.pid, since: t.at || Date.now(), exited, mode: launchMode, child });
         appendEntry(room, { kind: "system", author: "system", text: reapFailedText(agent, t.why === "timeout" ? { ...failure, why: "timeout" } : failure),
           meta: { notice: "reap-failed", seat: agent, warning: true } });
         broadcast(room, { type: "room", room: roomSummary(room) });
@@ -1177,7 +1215,8 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
         if (u && u.child === child) {
           room.unreaped.delete(agent);
           appendEntry(room, { kind: "system", author: "system",
-            text: `${agent}'s earlier process has now ended; ${agent} can start again.`,
+            text: `${agent}'s earlier CLI has now exited and closed its output; ${agent} can start again. ` +
+              "(Parley cannot see a process that closed its output and kept running.)",
             meta: { notice: "reap-confirmed", seat: agent } });
           broadcast(room, { type: "room", room: roomSummary(room) });
         }
@@ -2972,7 +3011,7 @@ function roomSummary(room) {
     stopping: [...room.runs.values()].filter((r) => r.stopRequested && room.busy.has(r.agent)).map((r) => r.agent),
     // Seats whose last process could not be confirmed gone; they will not start.
     unreaped: Object.fromEntries([...(room.unreaped || new Map())].map(([seat, u]) =>
-      [seat, { since: u.since, exited: !!u.exited }])),
+      [seat, { since: u.since, exited: !!u.exited, mode: u.mode || null }])),
     // Provenance rides alongside `busy` rather than replacing it: too much
     // already asks `busy.includes(agent)`, and those call sites only want the
     // yes/no. Anything that wants to show *what* a seat is answering reads
@@ -7236,8 +7275,10 @@ if ($picked) { Write-Output $picked }`;
       return resolve({ error: `couldn't open a folder picker on this system (${e.message}) — type the path instead` });
     }
     child.rtProcessGroup = !IS_WIN;
+    child.rtRoomName = room ? room.name : null;
+    const launchMode = room ? room.cfg.mode : null; // P6 r2: a Work process keeps Work rights
     let out = "", err = "", timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, PICKER_TIMEOUT_MS);
+    const timer = setTimeout(() => { timedOut = true; killTreeAsync(child); }, PICKER_TIMEOUT_MS);
     child.stdout.on("data", (d) => { out += d.toString("utf8"); });
     // stderr is piped, so it must be read: an unread pipe fills its buffer and
     // blocks the picker until the timeout, which then looks like a cancel.
@@ -7285,6 +7326,7 @@ function deleteRoom(room) {
   if (roomWorkInFlight(room)) {
     throw Object.assign(new Error("that room's agents are still working — stop them first"), { status: 409 });
   }
+  assertNoUnreaped(room); // P6 r2
   // Recoverable by design: a trashed room is just a folder you can drag back.
   // `.trash` starts with a dot, so validRoomName already hides it from the list.
   const trash = path.join(ROOT, ".trash");
@@ -7309,6 +7351,7 @@ function renameRoom(room, newName) {
   if (roomWorkInFlight(room)) {
     throw Object.assign(new Error("that room's agents are still working — stop them first"), { status: 409 });
   }
+  assertNoUnreaped(room); // P6 r2
 
   const oldName = room.name;
   const newDir = path.join(ROOT, newName);
@@ -7970,6 +8013,8 @@ const server = http.createServer(async (req, res) => {
       // covers the gaps between a chain's turns, where no seat is busy and a
       // hop is about to start.
       const projectBlockers = [...resetRequiredSeats].filter((id) => seatOccupied(room, id));
+      // P6 r2: an unconfirmed CLI may still be working in the current folder.
+      for (const id of (room.unreaped || new Map()).keys()) if (!projectBlockers.includes(id)) projectBlockers.push(id);
       if (projectChanged && (projectBlockers.length || room.exchanges > 0)) {
         const who = projectBlockers.length ? projectBlockers.join(" and ") : "the exchange in flight";
         const verb = projectBlockers.length > 1 ? "are" : "is";
@@ -7993,6 +8038,9 @@ const server = http.createServer(async (req, res) => {
         // it blocks the switch the same way.
         const writers = seatIds(room).filter((id) =>
           ["claude", "codex"].includes(providerIdOf(room, id)) && room.busy.has(id));
+        // P6 r2: a CLI launched in Work whose exit was never confirmed may
+        // still be running with Work rights after its turn was released.
+        for (const [id, u] of room.unreaped || []) if (u.mode === "work" && !writers.includes(id)) writers.push(id);
         if (writers.length) {
           const verb = writers.length > 1 ? "are" : "is";
           return json(res, 409, {
