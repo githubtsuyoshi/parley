@@ -26,6 +26,7 @@ import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
+import { utf8Collector, PS_UTF8_PREAMBLE } from "./lib/encoding.mjs";
 import { REAP_DEADLINE_MS, taskkillOutcome, posixKillOutcome, reapFailedText } from "./lib/reap.mjs";
 import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict,
   claudeSettingsVerdict, codexBillingConfigVerdict } from "./lib/billing.mjs";
@@ -1238,9 +1239,10 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
 
     child.on("error", (e) => { spawnErr = e; });
     child.on("exit", () => { exited = true; });
-    child.stdout.on("data", (d) => {
-      if (settled) return; // a turn already given up on reads nothing more
-      const s = d.toString("utf8");
+    // P7: one decoder per stream, so a character split across chunks survives.
+    const outText = utf8Collector(), errText = utf8Collector();
+    const takeStdout = (s) => {
+      if (!s) return;
       if (stdout.length < 20_000_000) stdout += s;
       buf += s;
       let i;
@@ -1252,8 +1254,13 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
         if (onLine) { try { onLine(line.trim()); } catch { /* tolerate bad line */ } }
       }
       if (buf.length > MAX_CLI_LINE_BYTES) { buf = ""; bufOverflow = true; }
+    };
+    const takeStderr = (s) => { if (s && stderr.length < 2_000_000) stderr += s; };
+    child.stdout.on("data", (d) => {
+      if (settled) return; // a turn already given up on reads nothing more
+      takeStdout(outText.write(d));
     });
-    child.stderr.on("data", (d) => { if (!settled && stderr.length < 2_000_000) stderr += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { if (!settled) takeStderr(errText.write(d)); });
     child.on("close", (code) => {
       clearTimeout(timer);
       clearTimeout(reapTimer);
@@ -1268,6 +1275,9 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
         return;
       }
       settled = true;
+      // P7: flush what each decoder still holds before the last line is read.
+      takeStdout(outText.end());
+      takeStderr(errText.end());
       if (room && agent && room.procs.get(agent) === child) room.procs.delete(agent);
       if (run && run.child === child) run.child = null;
       if (!bufOverflow && buf.trim() && onLine) { try { onLine(buf.trim()); } catch { /* ignore */ } }
@@ -7309,7 +7319,8 @@ try {
 }
 if ($picked) { Write-Output $picked }`;
       cmd = "powershell.exe";
-      args = ["-NoProfile", "-STA", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+      // P7: UTF-8 output, or a Japanese folder name comes back in CP932.
+      args = ["-NoProfile", "-STA", "-EncodedCommand", Buffer.from(PS_UTF8_PREAMBLE + script, "utf16le").toString("base64")];
     } else if (process.platform === "darwin") {
       cmd = "osascript";
       args = ["-e", 'POSIX path of (choose folder with prompt "Choose a project folder for this Parley room")'];
@@ -7328,16 +7339,18 @@ if ($picked) { Write-Output $picked }`;
     child.rtProcessGroup = !IS_WIN;
     let out = "", err = "", timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTreeAsync(child); }, PICKER_TIMEOUT_MS);
-    child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    const outText = utf8Collector(), errText = utf8Collector(); // P7
+    child.stdout.on("data", (d) => { out += outText.write(d); });
     // stderr is piped, so it must be read: an unread pipe fills its buffer and
     // blocks the picker until the timeout, which then looks like a cancel.
-    child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { err += errText.write(d); });
     child.on("error", (e) => {
       clearTimeout(timer);
       resolve({ error: `couldn't open a folder picker on this system (${e.message}) — type the path instead` });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      out += outText.end(); err += errText.end(); // P7
       // How the process ended is judged before what it printed. A picker that
       // wrote a path and then hung or crashed has not actually answered, and
       // treating its stdout as a result would hand the room a folder the user

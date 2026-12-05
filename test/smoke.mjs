@@ -5639,6 +5639,29 @@ async function main() {
       JSON.stringify({ doneAfterMs: doneAt - asked }));
   }
 
+  // ---- Hardening P7: Japanese text survives chunk boundaries ---------------
+  {
+    const JP = "日本語の返答です。文字化けしません🎌（全角記号・漢字・かな・ｶﾅ）";
+    const name = "p7utf8";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    for (const seat of ["claude", "codex"]) {
+      await say(name, `@${seat} SPLITUTF8`);
+      const d = await idle(name, 30000);
+      ok(`P7: ${seat}'s stdout cut inside multi-byte characters arrives intact`,
+        d.entries.some((e) => e.author === seat && e.text === JP),
+        JSON.stringify(d.entries.filter((e) => e.author === seat || e.kind === "system").map((e) => e.text)));
+    }
+    await say(name, "@claude SPLITUTF8ERR");
+    const d = await idle(name, 30000);
+    ok("P7: stderr cut mid-character, ending in a split character with no newline, arrives intact",
+      d.entries.some((e) => e.kind === "system" && (e.text || "").includes("エラー：認証の確認に失敗しました（日本語）終")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P7: no replacement characters anywhere in the room's log",
+      !fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8").includes("�"));
+  }
+
   // An explicit API-billing room passes keys through and skips the check.
   const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
   await api("POST", "/api/rooms", { name: "billingapi" });

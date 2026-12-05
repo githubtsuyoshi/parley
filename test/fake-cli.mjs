@@ -72,6 +72,11 @@
  *   RESUMEDELAY:<ms> hold a resumed invocation open before it fails, so a test
  *                   can change settings while the first attempt is still running
  *   SPAWNCHILD:<id> spawn a delayed sentinel child (proves Stop kills the tree)
+ *   SPLITUTF8       reply in Japanese (and an emoji) and write stdout in pieces
+ *                   cut INSIDE multi-byte characters, with pauses between them
+ *   SPLITUTF8ERR    fail with a Japanese stderr message cut the same way, whose
+ *                   last character is split across the final two writes and
+ *                   has no trailing newline (the stream-end flush)
  *   ORPHAN:<ms>     leave a grandchild holding this CLI's stdout/stderr for <ms>,
  *                   out of reach of the tree kill (its parent exits at once, and
  *                   on POSIX it has its own session). The CLI can die and Node's
@@ -562,6 +567,16 @@ if (failOnceSeat === (codexMode ? "codex" : "claude")) {
 if (isReview && has("REVIEWFAILONCE")) failLogicalTurn("review-once", "review");
 if (isFix && has("FIXFAILONCE")) failLogicalTurn("fix-once", "fix");
 
+if (has("SPLITUTF8ERR")) {
+  // The final character's bytes go out in two writes and no newline follows.
+  await writeSplit(process.stderr, "エラー：認証の確認に失敗しました（日本語）");
+  const last = Buffer.from("終", "utf8");
+  await new Promise((r) => process.stderr.write(last.subarray(0, 1), r));
+  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => process.stderr.write(last.subarray(1), r));
+  process.exit(2);
+}
+
 if ((isReview && /\bREVIEWFAIL\b/.test(current)) || /\bFAIL\b/.test(current)) {
   process.stderr.write("fake-cli: asked to fail\n");
   process.exit(2);
@@ -573,7 +588,25 @@ const reviewDelay = isReview && has("SLOWREVIEW", prompt) ? 5000 : 0;
 const hopDelay = isPeerRequest && after("HOPRESULT:") === "slow" ? 5000 : 0;
 await new Promise((r) => setTimeout(r, Number(slept || reviewDelay || hopDelay || process.env.FAKE_DELAY_MS || 250) + orderDelay));
 
-const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+// P7: write bytes in pieces cut inside multi-byte characters, pausing between
+// pieces so they reach the reader as separate chunks.
+async function writeSplit(stream, text) {
+  const bytes = Buffer.from(text, "utf8");
+  const cuts = [];
+  for (let i = 1; i < bytes.length && cuts.length < 60; i++) {
+    if ((bytes[i] & 0xc0) === 0x80 && (bytes[i - 1] & 0xc0) !== 0x80) cuts.push(i); // just after a lead byte
+  }
+  let from = 0;
+  for (const at of [...cuts, bytes.length]) {
+    await new Promise((r) => stream.write(bytes.subarray(from, at), r));
+    from = at;
+    await new Promise((r) => setTimeout(r, 12));
+  }
+}
+const splitUtf8 = has("SPLITUTF8") && !has("SPLITUTF8ERR");
+const pendingOut = [];
+if (splitUtf8) reply = "日本語の返答です。文字化けしません🎌（全角記号・漢字・かな・ｶﾅ）";
+const out = (o) => (splitUtf8 ? pendingOut.push(JSON.stringify(o) + "\n") : process.stdout.write(JSON.stringify(o) + "\n"));
 // Small pieces, spread over time, so one reply crosses several server-side
 // coalescing windows — which is what makes the increment/keyframe protocol
 // observable at all. Emitted in a burst they would all land inside a single
@@ -629,3 +662,6 @@ if (codexMode) {
   out({ type: "assistant", session_id: sessionId, message: { content: [{ type: "text", text: reply }] } });
   out({ type: "result", subtype: "success", result: reply, session_id: sessionId, is_error: false, usage: { input_tokens: 10, output_tokens: 7 } });
 }
+
+// P7: everything above was held back; send it now, cut mid-character.
+if (splitUtf8) await writeSplit(process.stdout, pendingOut.join(""));

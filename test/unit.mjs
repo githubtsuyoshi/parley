@@ -415,3 +415,31 @@ test("P6 stage 1: kill results are read, not assumed", async () => {
   const refused = reapFailedText("alpha", { why: "timeout", exited: false, kill: taskkillOutcome(5) });
   assert.match(refused, /^alpha was timed out, .*the CLI did not exit \(taskkill exited with status 5\)/);
 });
+
+test("P7: a UTF-8 character split across chunks is decoded once, and the tail is flushed", async () => {
+  const { utf8Collector } = await import("../lib/encoding.mjs");
+  const text = "日本語🎌ｶﾅ";
+  const bytes = Buffer.from(text, "utf8");
+  for (let size = 1; size <= 4; size++) {
+    const c = utf8Collector();
+    let got = "";
+    for (let i = 0; i < bytes.length; i += size) got += c.write(bytes.subarray(i, i + size));
+    got += c.end();
+    assert.equal(got, text, `chunk size ${size}`);
+  }
+  const c = utf8Collector();
+  const partial = c.write(Buffer.from("終", "utf8").subarray(0, 2));
+  assert.equal(partial, "");
+  assert.equal(c.end(), "�"); // an incomplete tail is shown, never dropped silently
+});
+
+test("P7: PowerShell writes UTF-8 to a pipe after PS_UTF8_PREAMBLE (Windows only)", async (t) => {
+  if (process.platform !== "win32") { t.skip("Windows PowerShell only"); return; }
+  const { PS_UTF8_PREAMBLE } = await import("../lib/encoding.mjs");
+  const { spawnSync } = await import("node:child_process");
+  const script = PS_UTF8_PREAMBLE + "Write-Output ([string][char]0x65E5 + [char]0x672C + [char]0x8A9E + [char]0x30D5 + [char]0x30A9 + [char]0x30EB + [char]0x30C0)";
+  const r = spawnSync("powershell.exe", ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { encoding: "buffer", windowsHide: true, timeout: 60000 });
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.equal(r.stdout.toString("utf8").trim(), "日本語フォルダ");
+});
