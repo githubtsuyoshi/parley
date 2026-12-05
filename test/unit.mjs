@@ -443,3 +443,40 @@ test("P7: PowerShell writes UTF-8 to a pipe after PS_UTF8_PREAMBLE (Windows only
   assert.equal(r.status, 0, String(r.stderr));
   assert.equal(r.stdout.toString("utf8").trim(), "日本語フォルダ");
 });
+
+test("P6 r4: a stop command is tracked until it EXITS, even if killing it fails", async () => {
+  const { runStopCommand } = await import("../lib/reap.mjs");
+  const { EventEmitter } = await import("node:events");
+  const fakeChild = () => Object.assign(new EventEmitter(), { killed: 0, kill() { this.killed++; return true; } });
+  const state = (p) => Promise.race([p.then((o) => o), new Promise((r) => setTimeout(() => r("pending"), 30))]);
+
+  // started, then a failed attempt to end it (Node 'error') -> still pending
+  let tk = fakeChild();
+  let p = runStopCommand(() => tk, { guardMs: 10 });
+  tk.emit("spawn");
+  await new Promise((r) => setTimeout(r, 20)); // guard fired: kill() asked
+  assert.equal(tk.killed, 1);
+  tk.emit("error", new Error("kill EPERM"));
+  assert.equal(await state(p), "pending");
+  tk.emit("exit", null);
+  assert.equal((await p).result, "failed"); // overdue -> "did not finish", but only after exit
+
+  // a normal run settles on exit with taskkill's status
+  tk = fakeChild();
+  p = runStopCommand(() => tk, { guardMs: 1000 });
+  tk.emit("spawn");
+  assert.equal(await state(p), "pending");
+  tk.emit("exit", 0);
+  assert.equal((await p).result, "sent");
+
+  // never started: 'error' without 'spawn' settles as failed
+  tk = fakeChild();
+  p = runStopCommand(() => tk, { guardMs: 1000 });
+  tk.emit("error", Object.assign(new Error("spawn taskkill ENOENT"), { code: "ENOENT" }));
+  const o = await p;
+  assert.equal(o.result, "failed");
+  assert.match(o.detail, /could not be run/);
+
+  // spawn itself throwing
+  assert.equal((await runStopCommand(() => { throw new Error("nope"); })).result, "failed");
+});

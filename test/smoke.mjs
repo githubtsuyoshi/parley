@@ -5639,6 +5639,34 @@ async function main() {
       JSON.stringify({ doneAfterMs: doneAt - asked }));
   }
 
+  {
+    // r4: settings saved while a turn waits for the previous stop command
+    // must be the settings it launches with. Work room, Claude on acceptEdits;
+    // the stop command lingers 2 s (test hook); during the wait the seat is
+    // narrowed to plan; the launch must carry plan, never acceptEdits.
+    const name = "p6cfgwait";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, permissionMode: "acceptEdits" }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6CFGSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await waitRoom(name, (x) => !x.room.busy.includes("claude"), "the stopped turn to end", 5000);
+    const before = (await room(name)).room;
+    await say(name, "@claude ARGJSON");
+    await sleep(400); // the new turn is now waiting for the stop command
+    const narrowed = await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, permissionMode: "plan" }, codex: { lurk: false } } });
+    const d = await idle(name, 20000);
+    const argv = d.entries.filter((e) => e.author === "claude" && /^ARGVJSON /.test(e.text || ""))
+      .map((e) => JSON.parse(e.text.slice(8))).pop() || [];
+    const mode = argv[argv.indexOf("--permission-mode") + 1];
+    ok("P6 r4: a turn waiting on a stop command launches with the settings saved during the wait",
+      (before.stopCommands || []).includes("claude") && narrowed.status === 200 && mode === "plan" && !argv.includes("acceptEdits"),
+      JSON.stringify({ stopCommands: before.stopCommands, cfg: narrowed.status, mode, argv,
+        system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
   // ---- Hardening P7: Japanese text survives chunk boundaries ---------------
   {
     const JP = "日本語の返答です。文字化けしません🎌（全角記号・漢字・かな・ｶﾅ）";

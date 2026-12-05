@@ -27,7 +27,7 @@ import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, code
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
 import { utf8Collector, PS_UTF8_PREAMBLE } from "./lib/encoding.mjs";
-import { REAP_DEADLINE_MS, taskkillOutcome, posixKillOutcome, reapFailedText } from "./lib/reap.mjs";
+import { REAP_DEADLINE_MS, taskkillOutcome, posixKillOutcome, reapFailedText, runStopCommand } from "./lib/reap.mjs";
 import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict,
   claudeSettingsVerdict, codexBillingConfigVerdict } from "./lib/billing.mjs";
 
@@ -1024,20 +1024,10 @@ function killTreeAsync(child, { lingerMs = 0 } = {}) {
     });
   }
   if (!IS_WIN) return Promise.resolve(killTree(child));
-  return new Promise((resolve) => {
-    let tk, overdue = false;
-    try {
-      tk = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
-    } catch (e) {
-      return resolve(taskkillOutcome(null, e));
-    }
-    // P6 r3: a taskkill that overruns is asked to end, but the outcome is only
-    // settled when taskkill itself has exited -- until then the seat stays
-    // closed, so an old PID's stop command can never overlap a new launch.
-    const guard = setTimeout(() => { overdue = true; try { tk.kill(); } catch { /* gone */ } }, 15000);
-    tk.on("error", (e) => { clearTimeout(guard); resolve(taskkillOutcome(null, e)); });
-    tk.on("exit", (code) => { clearTimeout(guard); resolve(overdue ? taskkillOutcome(null) : taskkillOutcome(code)); });
-  });
+  // P6 r4: lib/reap.mjs runStopCommand settles only when taskkill has exited
+  // (or never started) -- an 'error' after it started, e.g. a failed attempt
+  // to end an overrunning taskkill, keeps it tracked until its exit event.
+  return runStopCommand(() => spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }));
 }
 
 // Ask a CLI to stop, once (P6 stage 1). Every kill path goes through here:
@@ -1054,7 +1044,11 @@ function terminateChild(child, why) {
   if (typeof child.rtOnTerminate === "function") child.rtOnTerminate();
   // Test hooks only: a kill command that is slow to start (slowKill) or slow
   // to finish after the CLI is already gone (lingerKill), for one room each.
-  const hook = (name) => (TEST_HOOKS && TEST_HOOKS[name] && child.rtRoomName === TEST_HOOKS[name].room ? TEST_HOOKS[name].ms : 0);
+  const hook = (name) => {
+    const list = TEST_HOOKS && TEST_HOOKS[name] ? [].concat(TEST_HOOKS[name]) : [];
+    const hit = list.find((h) => h.room === child.rtRoomName);
+    return hit ? hit.ms : 0;
+  };
   const slow = hook("slowKill");
   const lingerMs = hook("lingerKill");
   const send = () => killTreeAsync(child, { lingerMs }).then((o) => {
@@ -1673,9 +1667,12 @@ function codexItemLabel(item) {
 
 /** Claude Code CLI: print mode + stream-json for live partial text. */
 async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
-  const cfg = room.cfg.agents[seat];
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
   await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
+  const cfg = room.cfg.agents[seat];
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
     const conflict = claudeTalkConflict(cfg);
@@ -1807,9 +1804,12 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 
 /** Codex CLI: exec mode + JSONL events; final text via --output-last-message. */
 async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onActivity, images = [], inputDir = null, allowEmpty = false }) {
-  const cfg = room.cfg.agents[seat];
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
   await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
+  const cfg = room.cfg.agents[seat];
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
     const conflict = codexTalkConflict(cfg);
@@ -1969,9 +1969,12 @@ function effectiveGeminiApprovalMode(cfg, roomMode) {
  *    listener turns need — the same role Claude's Plan mode plays.
  */
 async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
-  const cfg = room.cfg.agents[seat];
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
   await awaitStopCommands(room, seat); // P6 r3
   assertSeatReaped(room, seat); // P6 stage 1
+  const cfg = room.cfg.agents[seat];
   const protectedTurn = !!(discussion || readOnly);
   const sess = room.state.agents[seat].sessionRef;
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
