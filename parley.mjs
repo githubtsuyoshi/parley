@@ -7275,8 +7275,6 @@ if ($picked) { Write-Output $picked }`;
       return resolve({ error: `couldn't open a folder picker on this system (${e.message}) — type the path instead` });
     }
     child.rtProcessGroup = !IS_WIN;
-    child.rtRoomName = room ? room.name : null;
-    const launchMode = room ? room.cfg.mode : null; // P6 r2: a Work process keeps Work rights
     let out = "", err = "", timedOut = false;
     const timer = setTimeout(() => { timedOut = true; killTreeAsync(child); }, PICKER_TIMEOUT_MS);
     child.stdout.on("data", (d) => { out += d.toString("utf8"); });
