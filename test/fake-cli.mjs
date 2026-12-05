@@ -72,6 +72,10 @@
  *   RESUMEDELAY:<ms> hold a resumed invocation open before it fails, so a test
  *                   can change settings while the first attempt is still running
  *   SPAWNCHILD:<id> spawn a delayed sentinel child (proves Stop kills the tree)
+ *   ORPHAN:<ms>     leave a grandchild holding this CLI's stdout/stderr for <ms>,
+ *                   out of reach of the tree kill (its parent exits at once, and
+ *                   on POSIX it has its own session). The CLI can die and Node's
+ *                   'close' still waits -- what P6 stage 1 must not hang on.
  *   REVIEWFAILONCE  fail one logical pair-review turn, then review normally
  *   FIXFAILONCE     request a fix, then fail one logical pair-fix turn
  *   REVIEWFAIL      fail only when this reply reaches the pair reviewer
@@ -527,6 +531,16 @@ if (childId) {
   const script = `setTimeout(() => require("node:fs").writeFileSync(${JSON.stringify(sentinel)}, "survived\\n"), 1000)`;
   spawn(process.execPath, ["-e", script], { stdio: "ignore", windowsHide: true }).unref();
   fs.writeFileSync(ready, "ready\n", "utf8");
+}
+
+const orphanMs = Number(after("ORPHAN:"));
+if (orphanMs > 0) {
+  // middle: spawns the holder detached with inherited stdio, then exits.
+  const holder = `setTimeout(() => {}, ${orphanMs})`;
+  const middle = `const { spawn } = require("node:child_process");` +
+    `spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { detached: true, stdio: ["ignore", "inherit", "inherit"], windowsHide: true }).unref();`;
+  const m = spawn(process.execPath, ["-e", middle], { stdio: ["ignore", "inherit", "inherit"], windowsHide: true });
+  await new Promise((r) => m.on("exit", r));
 }
 
 const readyId = after("READY:");

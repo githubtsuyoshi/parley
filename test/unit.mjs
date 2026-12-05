@@ -396,3 +396,20 @@ test("P1: Codex config layers with a provider, profile or sign-in option stop th
     assert.ok(!/MARK/.test(v.reason), v.reason);
   }
 });
+
+test("P6 stage 1: kill results are read, not assumed", async () => {
+  const { taskkillOutcome, posixKillOutcome, reapFailedText, REAP_DEADLINE_MS } = await import("../lib/reap.mjs");
+  assert.equal(taskkillOutcome(0).result, "sent");
+  assert.equal(taskkillOutcome(128).result, "gone");
+  assert.equal(taskkillOutcome(1).result, "failed");
+  assert.equal(taskkillOutcome(null).result, "failed");
+  assert.equal(taskkillOutcome(0, new Error("ENOENT")).result, "failed");
+  assert.equal(posixKillOutcome(null).result, "sent");
+  assert.equal(posixKillOutcome(Object.assign(new Error("x"), { code: "ESRCH" })).result, "gone");
+  assert.equal(posixKillOutcome(Object.assign(new Error("x"), { code: "EPERM" })).result, "failed");
+  assert.ok(REAP_DEADLINE_MS >= 5000);
+  const held = reapFailedText("alpha", { why: "stop", exited: true, kill: { result: "sent" } });
+  assert.match(held, /^alpha was stopped, but Parley could not confirm it ended: its process exited, but something it started/);
+  const refused = reapFailedText("alpha", { why: "timeout", exited: false, kill: taskkillOutcome(5) });
+  assert.match(refused, /^alpha was timed out, .*its process did not exit \(taskkill exited with status 5\)/);
+});

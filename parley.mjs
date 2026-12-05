@@ -26,6 +26,7 @@ import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
 import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
+import { REAP_DEADLINE_MS, taskkillOutcome, posixKillOutcome, reapFailedText } from "./lib/reap.mjs";
 import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict,
   claudeSettingsVerdict, codexBillingConfigVerdict } from "./lib/billing.mjs";
 
@@ -707,22 +708,26 @@ function readCodexConfig() {
 }
 const CODEX_TALK_PINS = ["-c", 'approval_policy="never"'];
 const codexVersionCache = new Map();
-async function codexCliVersion(spec) {
+// `track` (P6 handoff from P5): run the probe on the seat's run so Stop
+// reaches it. A stopped probe is not cached.
+async function codexCliVersion(spec, track = null) {
   if (!spec || spec.error) return null;
   let stamp = "";
   try { stamp = String(fs.statSync(spec.pre[0] || spec.cmd).mtimeMs); } catch { /* PATH name */ }
   const key = [spec.cmd, ...spec.pre, stamp].join("\0");
   if (codexVersionCache.has(key)) return codexVersionCache.get(key);
-  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "", env: subscriptionEnv(process.env) });
+  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "", env: subscriptionEnv(process.env),
+    ...(track ? { room: track.room, agent: track.seat } : {}) });
+  if (r.stopped) throw new AdapterError(stoppedMessage(track ? track.seat : "codex", r), { stopped: true });
   const version = parseCodexVersion(r.code, r.stdout);
   codexVersionCache.set(key, version);
   return version;
 }
 // { ok, why } -- may this Talk turn resume? `why` names the first failed condition.
-async function codexTalkResumeVerdict(spec, cfg, inputDir) {
+async function codexTalkResumeVerdict(spec, cfg, inputDir, track = null) {
   if ((cfg.extraArgs || []).length) return { ok: false, key: "extra-args", why: "the seat has Extra CLI args" };
   if (inputDir) return { ok: false, key: "attachment", why: "this turn carries attachments (--add-dir)" };
-  const version = await codexCliVersion(spec);
+  const version = await codexCliVersion(spec, track);
   if (!talkResumeVerified(version, process.platform, CODEX_TALK_RESUME_VERIFIED)) {
     return { ok: false, key: `version:${version || "unknown"}`,
       why: CODEX_TALK_RESUME_VERIFIED.length
@@ -985,13 +990,51 @@ function resolveCommandUncached(cmd) {
 
 // ---------------------------------------------------------------- process runner
 
+// Returns what the OS said (P6 stage 1): { result: "sent" | "gone" | "failed", detail }.
+// "sent" is a request, not a confirmation -- runCli waits for the exit.
 function killTree(child) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid) return { result: "gone", detail: "no process" };
+  if (IS_WIN) {
+    const r = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 10000 });
+    return taskkillOutcome(r.status, r.error);
+  }
   try {
-    if (IS_WIN) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-    else if (child.rtProcessGroup) process.kill(-child.pid, "SIGKILL");
+    if (child.rtProcessGroup) process.kill(-child.pid, "SIGKILL");
     else child.kill("SIGKILL");
-  } catch { /* already gone */ }
+    return posixKillOutcome(null);
+  } catch (e) {
+    return posixKillOutcome(e);
+  }
+}
+
+// Ask a CLI to stop, once, and start runCli's reap deadline (P6 stage 1).
+// Every kill path goes through here: Stop, Stop-everything, the timeout and
+// a stop mark honoured at spawn.
+function terminateChild(child, why) {
+  if (!child || child.rtTermination) return child && child.rtTermination;
+  child.rtTermination = { why, at: Date.now(), kill: killTree(child) };
+  if (typeof child.rtOnTerminate === "function") child.rtOnTerminate();
+  return child.rtTermination;
+}
+const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_DEADLINE_MS;
+
+// A seat whose last process could not be confirmed gone does not start again
+// until it is (P6 stage 1). Cleared automatically when that process's pipes
+// finally close.
+function unreapedReason(room, seat) {
+  const u = room && room.unreaped && room.unreaped.get(seat);
+  return u ? `${seat} cannot start yet: its previous process (stopped at ${new Date(u.since).toLocaleTimeString()}) ` +
+    "has not been confirmed gone. End it in Task Manager, or restart Parley." : null;
+}
+// P6 stage 1: the stop notice says whether the exit was confirmed.
+function stoppedMessage(seat, r) {
+  return r && r.reapFailed
+    ? `${seat} was stopped by you — Parley could not confirm its process ended`
+    : `${seat} was stopped by you — its process has ended`;
+}
+function assertSeatReaped(room, seat) {
+  const why = unreapedReason(room, seat);
+  if (why) throw new AdapterError(why, { unreaped: true });
 }
 
 // `spawn()` reports a missing executable asynchronously through an `error`
@@ -1038,6 +1081,11 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
         timedOut: false, stopped: true, spawnError: false,
       });
     }
+    // P6 stage 1: never start a seat's process while its previous one may
+    // still be running. The adapters check first with a clearer message;
+    // this is the last line.
+    const blocked = room && agent ? unreapedReason(room, agent) : null;
+    if (blocked) return resolve({ code: -1, stdout: "", stderr: blocked, timedOut: false, stopped: false, spawnError: true, unreaped: true });
     let child;
     try {
       child = spawn(spec.cmd, [...spec.pre, ...args], {
@@ -1062,14 +1110,50 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
       // Stop won the race by a hair: it marked the record between the boundary
       // check above and the process existing. Honour it now that there is
       // something to kill.
-      if (run.stopRequested) { child.rtStopped = true; killTree(child); }
+      if (run.stopRequested) child.rtStopped = true;
     }
 
     let stdout = "", stderr = "", buf = "", bufOverflow = false, timedOut = false, spawnErr = null;
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs || 300000);
+    // P6 stage 1. `settled`: this call has resolved (normally, or because the
+    // reap deadline passed). `exited`: the process itself ended ('exit'),
+    // which on Windows can happen while a descendant still holds its pipes.
+    let settled = false, exited = false, reapTimer = null;
+    const timer = setTimeout(() => { timedOut = true; terminateChild(child, "timeout"); }, timeoutMs || 300000);
+    child.rtOnTerminate = () => {
+      if (reapTimer || settled) return;
+      reapTimer = setTimeout(onReapDeadline, reapDeadlineMs());
+    };
+    const outcome = (code) => ({
+      code: spawnErr ? -1 : code,
+      stdout, stderr: spawnErr ? String(spawnErr.message) : stderr,
+      timedOut,
+      stopped: !!child.rtStopped,
+      spawnError: !!spawnErr,
+    });
+    // The deadline passed with no confirmed exit: release the turn (never wait
+    // forever), remember the seat as unreaped, and say so in the transcript.
+    function onReapDeadline() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const t = child.rtTermination || { why: "stop", kill: null };
+      const failure = { exited, kill: t.kill, why: t.why, pid: child.pid };
+      if (room && agent) {
+        if (room.procs.get(agent) === child) room.procs.delete(agent);
+        if (run && run.child === child) run.child = null;
+        room.unreaped.set(agent, { pid: child.pid, since: t.at || Date.now(), exited, child });
+        appendEntry(room, { kind: "system", author: "system", text: reapFailedText(agent, t.why === "timeout" ? { ...failure, why: "timeout" } : failure),
+          meta: { notice: "reap-failed", seat: agent, warning: true } });
+        broadcast(room, { type: "room", room: roomSummary(room) });
+      }
+      resolve({ ...outcome(-1), reapFailed: failure });
+    }
+    if (run && run.stopRequested) terminateChild(child, "stop");
 
     child.on("error", (e) => { spawnErr = e; });
+    child.on("exit", () => { exited = true; });
     child.stdout.on("data", (d) => {
+      if (settled) return; // a turn already given up on reads nothing more
       const s = d.toString("utf8");
       if (stdout.length < 20_000_000) stdout += s;
       buf += s;
@@ -1083,19 +1167,27 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env })
       }
       if (buf.length > MAX_CLI_LINE_BYTES) { buf = ""; bufOverflow = true; }
     });
-    child.stderr.on("data", (d) => { if (stderr.length < 2_000_000) stderr += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { if (!settled && stderr.length < 2_000_000) stderr += d.toString("utf8"); });
     child.on("close", (code) => {
       clearTimeout(timer);
+      clearTimeout(reapTimer);
+      if (settled) {
+        // Confirmed after all: the process and every pipe holder are gone.
+        const u = room && agent && room.unreaped.get(agent);
+        if (u && u.child === child) {
+          room.unreaped.delete(agent);
+          appendEntry(room, { kind: "system", author: "system",
+            text: `${agent}'s earlier process has now ended; ${agent} can start again.`,
+            meta: { notice: "reap-confirmed", seat: agent } });
+          broadcast(room, { type: "room", room: roomSummary(room) });
+        }
+        return;
+      }
+      settled = true;
       if (room && agent && room.procs.get(agent) === child) room.procs.delete(agent);
       if (run && run.child === child) run.child = null;
       if (!bufOverflow && buf.trim() && onLine) { try { onLine(buf.trim()); } catch { /* ignore */ } }
-      resolve({
-        code: spawnErr ? -1 : code,
-        stdout, stderr: spawnErr ? String(spawnErr.message) : stderr,
-        timedOut,
-        stopped: !!child.rtStopped,
-        spawnError: !!spawnErr,
-      });
+      resolve(outcome(code));
     });
     // A prompt too large for the OS pipe buffer stays pending in libuv. If the
     // child exits first — a logged-out CLI, a rejected flag, or the Stop above
@@ -1488,6 +1580,7 @@ function codexItemLabel(item) {
 /** Claude Code CLI: print mode + stream-json for live partial text. */
 async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  assertSeatReaped(room, seat); // P6 stage 1
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
     const conflict = claudeTalkConflict(cfg);
@@ -1595,9 +1688,9 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
     env: launch.env, // P1: the environment the sign-in check ran with
   });
 
-  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
   if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
-  if (r.spawnError) throw new AdapterError(`could not launch claude (command: "${cfg.command}") — ${r.stderr}`);
+  if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`claude (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
       resumeFailed: !!sess && missingNativeSession(room, seat, r),
@@ -1620,6 +1713,7 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 /** Codex CLI: exec mode + JSONL events; final text via --output-last-message. */
 async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onActivity, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  assertSeatReaped(room, seat); // P6 stage 1
   const talkRoom = room.cfg.mode !== "work";
   if (talkRoom) {
     const conflict = codexTalkConflict(cfg);
@@ -1630,7 +1724,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   // under the verified conditions (version, OS, config, launch shape).
   const saved = room.state.agents[seat];
   const spec = resolveCommand(cfg.command);
-  const verdict = talkRoom ? await codexTalkResumeVerdict(spec, cfg, inputDir) : { ok: false, key: "work" };
+  const verdict = talkRoom ? await codexTalkResumeVerdict(spec, cfg, inputDir, { room, seat }) : { ok: false, key: "work" };
   let sess = saved.sessionRef;
   if (talkRoom && sess && (saved.sessionOrigin !== "talk-ro" || sess === "--last")) sess = null;
   if (talkRoom && !verdict.ok) {
@@ -1726,9 +1820,9 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   try { fileText = fs.readFileSync(tmp, "utf8").trim() || null; } catch { /* no file */ }
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
 
-  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
   if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
-  if (r.spawnError) throw new AdapterError(`could not launch codex (command: "${cfg.command}") — ${r.stderr}`);
+  if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`codex (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
       resumeFailed: !!sess && missingNativeSession(room, seat, r),
@@ -1780,6 +1874,7 @@ function effectiveGeminiApprovalMode(cfg, roomMode) {
  */
 async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
   const cfg = room.cfg.agents[seat];
+  assertSeatReaped(room, seat); // P6 stage 1
   const protectedTurn = !!(discussion || readOnly);
   const sess = room.state.agents[seat].sessionRef;
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
@@ -1833,7 +1928,7 @@ async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, o
     } catch { /* not a single JSON document; fall through to the raw text */ }
   }
 
-  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
   if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
   if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
@@ -2148,6 +2243,7 @@ function loadRoom(name, seatChoice, create = false) {
     // fence. See applyAdapterSession.
     cfgEpoch: {},
     busy: new Map(),      // agent -> { startedAt, runId }
+    unreaped: new Map(),  // seat -> { pid, since, exited, child } (P6 stage 1)
     streams: new Map(),   // agent -> coalesced live-reply state, see streamText
     // agent -> Set<resolve>. Hops, causal returns, catch-up returns and pair
     // steps used to poll for a free seat on 150/500ms timers, adding up to half
@@ -2729,7 +2825,7 @@ async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, sea
   if (!layers.ok) return { ok: false, reason: `${layers.reason}; Parley cannot confirm subscription billing` };
   const args = pid === "claude" ? ["auth", "status", "--json"] : [...CODEX_PROVIDER_PIN, "login", "status"];
   const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env, ...(track ? { room, agent: seat } : {}) });
-  if (r.stopped) return { ok: false, stopped: true, reason: "stopped" };
+  if (r.stopped) return { ok: false, stopped: true, reapFailed: r.reapFailed || null, reason: "stopped" };
   const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
   // A launch failure stays as actionable as on a turn: name the OS error.
   const verdict = r.spawnError
@@ -2766,7 +2862,7 @@ async function requireSubscription(room, seat, spec) {
   const snapshot = launchSnapshot(room, seat);
   const env = childEnvFor(room, seat);
   const v = await subscriptionVerdict(room, seat, spec, env, { track: true });
-  if (v.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (v.stopped) throw new AdapterError(stoppedMessage(seat, v), { stopped: true });
   if (!v.ok) {
     throw new AdapterError(`${seat} was not started: ${v.reason}. Parley keeps Claude and Codex on your subscription — ` +
       "sign in with the subscription, or set this room's billing to \"api\" to allow API billing.");
@@ -2872,6 +2968,11 @@ function roomSummary(room) {
     // ordinary hop and lurk chain as much as a pair cycle.
     working: !!room.pairActive || room.exchanges > 0,
     busy: [...room.busy.keys()],
+    // P6 stage 1: Stop was asked for and the process is not confirmed gone yet.
+    stopping: [...room.runs.values()].filter((r) => r.stopRequested && room.busy.has(r.agent)).map((r) => r.agent),
+    // Seats whose last process could not be confirmed gone; they will not start.
+    unreaped: Object.fromEntries([...(room.unreaped || new Map())].map(([seat, u]) =>
+      [seat, { since: u.since, exited: !!u.exited }])),
     // Provenance rides alongside `busy` rather than replacing it: too much
     // already asks `busy.includes(agent)`, and those call sites only want the
     // yes/no. Anything that wants to show *what* a seat is answering reads
@@ -6911,7 +7012,9 @@ const STOP_SCOPES = new Set(["seat", "active", "queue", "all"]);
 function stopRun(room, run) {
   run.stopRequested = true;
   const child = run.child || room.procs.get(run.agent);
-  if (child) { child.rtStopped = true; killTree(child); }
+  if (child) { child.rtStopped = true; terminateChild(child, "stop"); }
+  // "Stop requested" is visible until the turn ends (P6 stage 1).
+  broadcast(room, { type: "room", room: roomSummary(room) });
 }
 
 // The runs the user could actually see when they clicked, as [{agent, runId}].
@@ -7001,7 +7104,7 @@ function handleStop(room, opts = {}) {
   for (const [seat, child] of room.procs) {
     if (room.runs.has(seat)) continue;
     child.rtStopped = true;
-    killTree(child);
+    terminateChild(child, "stop");
     count++;
   }
   return { stopped: count > 0, count, cancelled, stale: false, scope, agent: null };

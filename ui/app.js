@@ -2061,7 +2061,10 @@ function applySummary(s) {
       // A seat can be both: sleep stops the *next* launch, so a response
       // already running still says so.
       const bits = [];
-      if (s.busy.includes(a)) bits.push("typing…");
+      // P6 stage 1: Stop asked for / process not confirmed gone are told apart.
+      if ((s.stopping || []).includes(a)) bits.push("stopping…");
+      else if (s.busy.includes(a)) bits.push("typing…");
+      if (s.unreaped && s.unreaped[a]) bits.push("stop not confirmed");
       if (ag.catchUp && !s.busy.includes(a)) bits.push("catch-up queued");
       // Held is a subset of pending, never an addend — "3 held · 14 pending"
       // means 3 of those 14 are messages the user addressed to this seat.

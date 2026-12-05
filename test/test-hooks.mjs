@@ -18,4 +18,7 @@ globalThis.__parleyTestHooks = Object.freeze({
   claudeConfigDir: process.env.PARLEY_TEST_CLAUDE_CONFIG_DIR ||
     path.join(os.tmpdir(), `parley-test-no-claude-config-${process.pid}`),
   claudeManagedSettings: path.join(os.tmpdir(), `parley-test-no-claude-managed-${process.pid}`, "managed-settings.json"),
+  // Hardening P6 stage 1: a shorter "stop requested -> reap failed" deadline,
+  // so a test can watch it pass (PARLEY_TEST_REAP_DEADLINE_MS, default 4 s).
+  reapDeadlineMs: Number(process.env.PARLEY_TEST_REAP_DEADLINE_MS) || 4000,
 });

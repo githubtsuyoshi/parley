@@ -5432,6 +5432,88 @@ async function main() {
       JSON.stringify({ freedAfterMs: freed && freed - asked, runs: w.runs() }));
   }
 
+  // ---- Hardening P6 stage 1: stop requested / exit confirmed / reap failed --
+  {
+    // A clean Stop says the exit was confirmed.
+    const name = "p6cleanstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6CLEANSHOULDNOTRUN SLEEP:20000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const d = await idle(name, 20000);
+    ok("P6: a clean Stop reports that the process has ended",
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — its process has ended/.test(e.text || "")) &&
+      !d.entries.some((e) => e.meta && e.meta.notice === "reap-failed"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // A grandchild keeps the CLI's pipes open after the CLI is killed. Parley
+    // must show "stopping…", give up after the deadline (4 s in tests) instead
+    // of waiting forever, refuse to start the seat while that holder lives,
+    // and notice when it finally goes.
+    const name = "p6orphan";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    const t0 = Date.now();
+    await say(name, "@claude ORPHAN:11000 SLEEP:30000 SAY:P6ORPHANSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(2000); // sign-in check done, the CLI and its orphan are running
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const during = (await room(name)).room;
+    const freed = await freeWithin(name, "claude", 9000);
+    const after = (await room(name)).room;
+    let d = await idle(name, 20000);
+    ok("P6: while the stop is unconfirmed the seat reads as stopping",
+      Array.isArray(during.stopping) && during.stopping.includes("claude"), JSON.stringify(during.stopping));
+    ok("P6: Parley stops waiting at the reap deadline instead of hanging",
+      freed !== null && freed - asked >= 3500 && freed - asked < 9000,
+      JSON.stringify({ freedAfterMs: freed && freed - asked }));
+    ok("P6: the transcript says the stop could not be confirmed",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && e.meta.seat === "claude" &&
+        /could not confirm it ended: its process exited, but something it started is still holding its output open/.test(e.text || "")) &&
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — Parley could not confirm its process ended/.test(e.text || "")) &&
+      !d.entries.some((e) => e.author === "claude" && /P6ORPHANSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P6: the room summary lists the seat as unreaped", !!(after.unreaped && after.unreaped.claude), JSON.stringify(after.unreaped));
+    // While the holder lives, the seat does not start.
+    if (Date.now() - t0 < 9500) {
+      await say(name, "@claude SAY:P6BLOCKEDSHOULDNOTRUN");
+      d = await idle(name, 20000);
+      ok("P6: an unreaped seat refuses to start a new turn",
+        d.entries.some((e) => e.kind === "system" && /claude cannot start yet: its previous process/.test(e.text || "")) &&
+        !d.entries.some((e) => e.author === "claude" && e.text === "P6BLOCKEDSHOULDNOTRUN"),
+        JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    } else {
+      ok("P6: an unreaped seat refuses to start a new turn (skipped: the holder outlived the window)", true);
+    }
+    // The holder exits at ~11 s: Parley notices and frees the seat.
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the orphan to exit", 20000);
+    await say(name, "@claude SAY:P6AGAINRUNS");
+    d = await idle(name, 20000);
+    ok("P6: once the holder is gone the seat is confirmed and starts again",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-confirmed" && e.meta.seat === "claude") &&
+      d.entries.some((e) => e.author === "claude" && e.text === "P6AGAINRUNS"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // The timeout path goes through the same deadline.
+    const name = "p6timeout";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, timeoutMs: 10000, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude ORPHAN:17000 SLEEP:30000 SAY:P6TIMEOUTSHOULDNOTRUN");
+    const d = await idle(name, 30000);
+    ok("P6: a timed-out CLI whose output stays held is reported, not waited on",
+      d.entries.some((e) => e.kind === "system" && /claude timed out after 10s/.test(e.text || "")) &&
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /claude was timed out, but Parley could not confirm it ended/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+
   // An explicit API-billing room passes keys through and skips the check.
   const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
   await api("POST", "/api/rooms", { name: "billingapi" });
