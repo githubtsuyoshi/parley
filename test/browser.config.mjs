@@ -2,7 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: ".",
-  testMatch: ["browser.mjs", "browser-policy.mjs"],
+  testMatch: ["browser.mjs", "browser-policy.mjs", "browser-injection.mjs"],
   timeout: 45_000,
   expect: { timeout: 8_000 },
   fullyParallel: false,

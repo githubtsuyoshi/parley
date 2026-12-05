@@ -360,7 +360,6 @@ function highlightCode(escaped, lang) {
 // sentinels so no other rule can touch their contents.
 const SENT_A = "", SENT_B = "";
 const SENT_LINE = new RegExp("^" + SENT_A + "(\\d+)" + SENT_B + "$");
-const SENT_ANY = new RegExp(SENT_A + "(\\d+)" + SENT_B, "g");
 function splitTableRow(line) {
   let text = line.trim();
   if (!text.includes("|")) return null;
@@ -370,13 +369,11 @@ function splitTableRow(line) {
 
   const cells = [];
   let cell = "", inCode = false;
+  // UI audit r3: cells are split on the escaped MARKDOWN, before any inline
+  // HTML exists, so a "|" can never cut through a link's attribute. A "|"
+  // inside a `code span` stays in its cell.
   for (let i = 0; i < text.length; i++) {
-    if (text.startsWith("<code>", i)) {
-      inCode = true; cell += "<code>"; i += 5; continue;
-    }
-    if (text.startsWith("</code>", i)) {
-      inCode = false; cell += "</code>"; i += 6; continue;
-    }
+    if (text[i] === "`") { inCode = !inCode; cell += "`"; continue; }
     if (text[i] === "\\" && text[i + 1] === "|") {
       cell += "|"; i++; continue;
     }
@@ -393,17 +390,45 @@ function tableAlignments(line, columns) {
   if (!cells || cells.length !== columns || !cells.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
   return cells.map((cell) => cell.startsWith(":") && cell.endsWith(":") ? "center" : cell.endsWith(":") ? "right" : "left");
 }
+// UI audit r2: a link target is checked as a URL, not as text. The match runs
+// on escaped text, so undo the escaping first, parse it, accept only http(s),
+// and write back the parser's own serialization, escaped for the attribute.
+const unesc = (s) => String(s).replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+function safeLinkHref(escapedTarget) {
+  let url;
+  try { url = new URL(unesc(escapedTarget)); } catch { return null; }
+  return url.protocol === "http:" || url.protocol === "https:" ? esc(url.href) : null;
+}
+function codeBlockHTML(b) {
+  return `<div class="codeblock"><div class="cb-head"><span>${esc(b.lang || "code")}</span>` +
+    `<button class="cb-copy">copy</button></div><pre><code>` +
+    `${highlightCode(esc(b.code.replace(/\n$/, "")), b.lang)}</code></pre></div>`;
+}
 function renderMD(src) {
   const blocks = [];
-  src = String(src).replace(/```([\w+-]*)\r?\n([\s\S]*?)```/g, (m, lang, code) => {
+  // UI audit r2: the code-block placeholders are private-use characters, so a
+  // message could contain them too. Neutralise any in the input first, put
+  // each placeholder on a line of its own, and expand it only where a whole
+  // line is a placeholder -- never by a search-and-replace over finished HTML,
+  // which used to reach inside a link's href.
+  src = String(src).replace(/[\uE000\uE001]/g, "\uFFFD");
+  src = src.replace(/```([\w+-]*)\r?\n([\s\S]*?)```/g, (m, lang, code) => {
     blocks.push({ lang, code });
-    return SENT_A + (blocks.length - 1) + SENT_B;
+    return "\n" + SENT_A + (blocks.length - 1) + SENT_B + "\n";
   });
-  let t = esc(src);
-  t = t.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  t = t.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
-  t = t.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  const t = esc(src);
+  // UI audit r3: inline markup (code spans, emphasis, links) is rendered per
+  // piece of text AFTER the block structure -- paragraphs, list items,
+  // headings, quotes and table cells -- has been decided, never before.
+  const inline = (x) => {
+    x = x.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+    x = x.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+    x = x.replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s.,;:!?)]|$)/g, "$1<em>$2</em>");
+    return x.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (m, label, target) => {
+      const href = safeLinkHref(target);
+      return href ? `<a href="${href}" target="_blank" rel="noopener">${label}</a>` : m;
+    });
+  };
 
   const lines = t.split(/\r?\n/);
   let html = "", para = [], list = null, listGap = false; // list: {type, start, items}
@@ -427,7 +452,13 @@ function renderMD(src) {
     const raw = lines[lineIndex];
     const line = raw.trimEnd();
     let m;
-    if (SENT_LINE.test(line.trim())) { flushPara(); flushList(); html += line.trim(); continue; }
+    const sent = SENT_LINE.exec(line.trim());
+    if (sent) {
+      flushPara(); flushList();
+      const b = blocks[+sent[1]];
+      if (b) html += codeBlockHTML(b);
+      continue;
+    }
     if (!line.trim()) { flushPara(); if (list) listGap = true; else flushList(); continue; }
     const header = splitTableRow(line);
     const alignments = header && lineIndex + 1 < lines.length
@@ -436,7 +467,7 @@ function renderMD(src) {
     if (header && alignments) {
       flushPara(); flushList();
       const cellHTML = (tag, cells) => cells.map((cell, i) =>
-        `<${tag} class="align-${alignments[i]}">${cell}</${tag}>`).join("");
+        `<${tag} class="align-${alignments[i]}">${inline(cell)}</${tag}>`).join("");
       const rows = [];
       let next = lineIndex + 2;
       while (next < lines.length && lines[next].trim()) {
@@ -451,28 +482,21 @@ function renderMD(src) {
       lineIndex = next - 1;
       continue;
     }
-    if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) { flushPara(); flushList(); html += `<h${m[1].length}>${m[2]}</h${m[1].length}>`; continue; }
+    if ((m = /^(#{1,4})\s+(.*)$/.exec(line))) { flushPara(); flushList(); html += `<h${m[1].length}>${inline(m[2])}</h${m[1].length}>`; continue; }
     if (/^(---|\*\*\*|___)$/.test(line.trim())) { flushPara(); flushList(); html += "<hr>"; continue; }
-    if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) { addItem("ul", m[1]); continue; }
-    if ((m = /^\s*(\d+)[.)]\s+(.*)$/.exec(line))) { addItem("ol", m[2], Number(m[1])); continue; }
-    if ((m = /^&gt;\s?(.*)$/.exec(line))) { flushPara(); flushList(); html += "<blockquote>" + m[1] + "</blockquote>"; continue; }
+    if ((m = /^\s*[-*+]\s+(.*)$/.exec(line))) { addItem("ul", inline(m[1])); continue; }
+    if ((m = /^\s*(\d+)[.)]\s+(.*)$/.exec(line))) { addItem("ol", inline(m[2]), Number(m[1])); continue; }
+    if ((m = /^&gt;\s?(.*)$/.exec(line))) { flushPara(); flushList(); html += "<blockquote>" + inline(m[1]) + "</blockquote>"; continue; }
     // Wrapped or indented text belongs to the item above it; only an
     // unindented line after a blank one starts something new.
     if (list && list.items.length && (!listGap || /^\s{2,}\S/.test(raw))) {
-      list.items[list.items.length - 1] += (listGap ? "<br><br>" : "<br>") + line.trim();
+      list.items[list.items.length - 1] += (listGap ? "<br><br>" : "<br>") + inline(line.trim());
       listGap = false; continue;
     }
-    flushList(); para.push(line);
+    flushList(); para.push(inline(line));
   }
   flushPara(); flushList();
 
-  html = html.replace(SENT_ANY, (m, i) => {
-    const b = blocks[+i];
-    if (!b) return m;
-    return `<div class="codeblock"><div class="cb-head"><span>${esc(b.lang || "code")}</span>` +
-      `<button class="cb-copy">copy</button></div><pre><code>` +
-      `${highlightCode(esc(b.code.replace(/\n$/, "")), b.lang)}</code></pre></div>`;
-  });
   return html;
 }
 document.addEventListener("click", (e) => {
@@ -999,7 +1023,7 @@ function entryEl(e) {
     : e.meta && e.meta.lurk ? ' <span style="opacity:.6">· 👂 chimed in</span>'
     : e.meta && e.meta.hop && !(e.meta && e.meta.pair) ? ' <span style="opacity:.6">· ⛓ follow-up</span>' : deferTag));
   const userPair = e.meta && e.meta.pair && typeof e.meta.pair === "object"
-    ? ` · 🔁 pair ×${e.meta.pair.rounds} (${e.meta.pair.worker} works, ${e.meta.pair.reviewer} reviews)` : "";
+    ? ` · 🔁 pair ×${esc(e.meta.pair.rounds)} (${esc(e.meta.pair.worker)} works, ${esc(e.meta.pair.reviewer)} reviews)` : "";
   // An auto-composed "Continue responding to this message." must never read as
   // something the user typed; the quote header above says what it is about, and
   // this says how it got here.
@@ -1628,8 +1652,8 @@ function ensureLive(agent, startedAt, label) {
   div.className = "msg agent " + agent;
   div.dataset.liveAgent = agent;
   div.innerHTML = `<div class="meta"><span class="avatar">${esc(seatAvatar(agent))}</span>` +
-    `<span class="who">${agent.charAt(0).toUpperCase() + agent.slice(1)}</span>` +
-    `<span class="live-label">${label || "is thinking"} <span class="elapsed"></span></span></div>` +
+    `<span class="who">${esc(agent.charAt(0).toUpperCase() + agent.slice(1))}</span>` +
+    `<span class="live-label">${esc(label || "is thinking")} <span class="elapsed"></span></span></div>` +
     `<div class="quote-slot"></div>` +
     `<div class="bubble"><span class="thinking-dots"><i></i><i></i><i></i></span></div>`;
   chat.appendChild(div);
@@ -2061,7 +2085,11 @@ function applySummary(s) {
       // A seat can be both: sleep stops the *next* launch, so a response
       // already running still says so.
       const bits = [];
-      if (s.busy.includes(a)) bits.push("typing…");
+      // P6 stage 1: Stop asked for / process not confirmed gone are told apart.
+      if ((s.stopping || []).includes(a)) bits.push("stopping…");
+      else if (s.busy.includes(a)) bits.push("typing…");
+      if (s.unreaped && s.unreaped[a]) bits.push("stop not confirmed");
+      else if ((s.stopCommands || []).includes(a) && !s.busy.includes(a)) bits.push("finishing stop…");
       if (ag.catchUp && !s.busy.includes(a)) bits.push("catch-up queued");
       // Held is a subset of pending, never an addend — "3 held · 14 pending"
       // means 3 of those 14 are messages the user addressed to this seat.
@@ -3228,7 +3256,7 @@ async function refreshRooms() {
       return (p && p.avatar) || String(a)[0].toUpperCase();
     };
     const seatTag = nonDefault
-      ? `<span style="font-size:10px;opacity:.7">${seats.map(rowAvatar).join("+")}</span>`
+      ? `<span style="font-size:10px;opacity:.7">${esc(seats.map(rowAvatar).join("+"))}</span>`
       : "";
     // A row, not one big button: the rename and delete controls have to be real
     // buttons to be reachable by keyboard, and nesting a button inside a button
@@ -3744,7 +3772,7 @@ function mentionCheck() {
   mSel = 0;
   const el = $("mention");
   el.innerHTML = mItems.map((x, i) =>
-    `<button data-i="${i}" class="${i === 0 ? "sel" : ""}"><span class="mdot" style="background:${x.color}"></span>${x.tag}</button>`).join("");
+    `<button data-i="${i}" class="${i === 0 ? "sel" : ""}"><span class="mdot" style="background:${esc(x.color)}"></span>${esc(x.tag)}</button>`).join("");
   el.style.display = "block";
   el.querySelectorAll("button").forEach((b) => { b.onclick = () => pickMention(+b.dataset.i); });
 }

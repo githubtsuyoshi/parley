@@ -72,6 +72,19 @@
  *   RESUMEDELAY:<ms> hold a resumed invocation open before it fails, so a test
  *                   can change settings while the first attempt is still running
  *   SPAWNCHILD:<id> spawn a delayed sentinel child (proves Stop kills the tree)
+ *   SPLITUTF8       reply in Japanese (and an emoji) and write stdout in pieces
+ *                   cut INSIDE multi-byte characters, with pauses between them
+ *   SPLITUTF8ERR    fail with a Japanese stderr message cut the same way, whose
+ *                   last character is split across the final two writes and
+ *                   has no trailing newline (the stream-end flush)
+ *   XSSREPLY        reply with HTML/markdown injection attempts (UI audit)
+ *   XSSWRITE        report a file change whose path is an injection attempt
+ *                   (reported only; nothing is written)
+ *   XSSERR          fail with an injection attempt on stderr
+ *   ORPHAN:<ms>     leave a grandchild holding this CLI's stdout/stderr for <ms>,
+ *                   out of reach of the tree kill (its parent exits at once, and
+ *                   on POSIX it has its own session). The CLI can die and Node's
+ *                   'close' still waits -- what P6 stage 1 must not hang on.
  *   REVIEWFAILONCE  fail one logical pair-review turn, then review normally
  *   FIXFAILONCE     request a fix, then fail one logical pair-fix turn
  *   REVIEWFAIL      fail only when this reply reaches the pair reviewer
@@ -84,6 +97,45 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 
 const argv = process.argv.slice(2);
+// Hardening P3: Parley asks `codex --version` before resuming in Talk.
+// FAKE_CODEX_VERSION lets a wrapper script pose as an unverified version.
+if (argv.length === 1 && argv[0] === "--version") {
+  // P6 r2: a slow probe, with a marker when it starts, so a test can Stop it.
+  if (process.env.FAKE_VERSION_STARTED_FILE) fs.writeFileSync(process.env.FAKE_VERSION_STARTED_FILE, "started\n");
+  if (Number(process.env.FAKE_VERSION_DELAY_MS) > 0) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_VERSION_DELAY_MS)));
+  process.stdout.write((process.env.FAKE_CODEX_VERSION || "codex-cli 0.0.0-fake") + "\n");
+  process.exit(0);
+}
+// Hardening P1: Parley asks how the CLI is signed in before each launch.
+// FAKE_CLAUDE_AUTH_METHOD / FAKE_CODEX_LOGIN let a wrapper pose as an API-key
+// login (or anything else); FAKE_AUTH_FAIL makes the check fail. Every check
+// is recorded in FAKE_AUTH_LOG (cwd and which billing variables it could see).
+const visibleBillingVars = () => Object.keys(process.env).filter((k) =>
+  /^(ANTHROPIC_|OPENAI_|CLAUDE_CODE_USE_)/i.test(k) || /^(CODEX_API_KEY|AWS_BEARER_TOKEN_BEDROCK)$/i.test(k)).sort();
+// Leading `-c key=value` pairs (Parley pins the Codex provider) are skipped.
+let authAt = 0;
+while (argv[authAt] === "-c" && authAt + 1 < argv.length) authAt += 2;
+const authCheck = (argv[authAt] === "auth" && argv[authAt + 1] === "status") ? "claude"
+  : (argv[authAt] === "login" && argv[authAt + 1] === "status") ? "codex" : null;
+if (authCheck && process.env.FAKE_AUTH_LOG) {
+  fs.appendFileSync(process.env.FAKE_AUTH_LOG + ".argv", JSON.stringify(argv) + "\n");
+}
+if (authCheck) {
+  if (process.env.FAKE_AUTH_LOG) {
+    fs.appendFileSync(process.env.FAKE_AUTH_LOG, JSON.stringify({ check: authCheck, cwd: process.cwd(), keys: visibleBillingVars() }) + "\n");
+  }
+  if (process.env.FAKE_AUTH_FAIL) process.exit(1);
+  // FAKE_AUTH_DELAY_MS holds the check open; FAKE_AUTH_SWITCH_FILE, once it
+  // exists, turns the answer into an API-key login.
+  if (process.env.FAKE_AUTH_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.FAKE_AUTH_DELAY_MS)));
+  const switched = process.env.FAKE_AUTH_SWITCH_FILE && fs.existsSync(process.env.FAKE_AUTH_SWITCH_FILE);
+  if (authCheck === "claude") {
+    process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: switched ? "api_key" : (process.env.FAKE_CLAUDE_AUTH_METHOD || "claude.ai"), email: "fake@example.invalid" }) + "\n");
+  } else {
+    process.stderr.write((switched ? "Logged in using an API key" : (process.env.FAKE_CODEX_LOGIN || "Logged in using ChatGPT")) + "\n");
+  }
+  process.exit(0);
+}
 // Codex global options may precede `exec` (notably Parley's isolated
 // `--add-dir`). Find the subcommand instead of assuming argv[0].
 const execIndex = argv.indexOf("exec");
@@ -366,6 +418,9 @@ if (after("HOPRESULT:")) {
   reply = argvReply();
 } else if (isPeerRequest && has("HOPVERSION", prompt)) {
   reply = prompt.startsWith("[Update to your standing instructions") ? "HOPVERSIONYES" : "HOPVERSIONNO";
+} else if (has("ENVKEYS")) {
+  // Hardening P1: which billing variables this turn's process could see.
+  reply = "ENVKEYS " + JSON.stringify(visibleBillingVars());
 } else if (has("ARGJSON")) {
   // Diagnostic argv often contains the standing contract's literal @example.
   // Keep that data inspectable without turning the diagnostic reply into an
@@ -430,6 +485,37 @@ if (after("HOPRESULT:")) {
   reply = `@${codexMode ? "claude" : "codex"} PINGPONG`;
 } else if (has("ORDERSTART")) {
   reply = codexMode ? "@claude FROMCODEX" : "@codex FROMCLAUDE";
+} else if (has("XSSREPLY") || has("XSSWRITE")) {
+  // UI injection audit: every line tries a different way out of the text.
+  reply = [
+    "XSSMARK plain <img src=x onerror=\"window.__xss='reply-img'\"> and <script>window.__xss='reply-script'</script>",
+    "\"><svg onload=window.__xss='reply-svg'>",
+    "# heading <img src=x onerror=window.__xss='reply-h1'>",
+    "**bold <img src=x onerror=window.__xss='reply-bold'>** and `code <b onmouseover=window.__xss='reply-code'>x</b>`",
+    "[js link](javascript:window.__xss='reply-js') [spaced link](https://example.invalid/\" onmouseover=\"window.__xss='reply-space')",
+    // r2: inputs that DO become links -- the href must be the parsed URL, and a
+    // code-block placeholder in the target must not expand there.
+    "[good](https://example.invalid/ok) [attr](https://example.invalid/a\"onmouseover=\"window.__xss='reply-attr')",
+    "```", "\"><img src=x onerror=window.__xss='reply-sentinel-block'>", "```",
+    "[sentinel](https://example.invalid/\uE0000\uE001) and a bare \uE0000\uE001 placeholder",
+    "",
+    // r3: links inside table cells, header and body; a pipe inside a link
+    // target must not cut the cell (escaped \| stays in the URL; a bare | ends
+    // the cell, so that link is never formed).
+    "| [h](https://example.invalid/h) | tblmark |", "|---|---|",
+    "| [c](https://example.invalid/c) | [d](https://example.invalid/pi\\|pe) |",
+    "| [p](https://example.invalid/a|b) | x |",
+    "", // ends this table before the next one starts
+    "| a <img src=x onerror=window.__xss='reply-th'> | b |", "|---|---|", "| <iframe srcdoc='<script>parent.__xss=1</script>'></iframe> | c |",
+    "> quote <img src=x onerror=window.__xss='reply-quote'>",
+    "- item <img src=x onerror=window.__xss='reply-li'>",
+    "```html", "</code></pre><img src=x onerror=window.__xss='reply-codeblock'>", "```",
+    "```<img src=x onerror=window.__xss='reply-lang'>", "x", "```",
+  ].join("\n");
+  if (has("XSSWRITE")) wroteFile = "<img src=x onerror=window.__xss='activity'>.txt";
+} else if (has("XSSERR")) {
+  process.stderr.write("<img src=x onerror=window.__xss='stderr'> <script>window.__xss='stderr-script'</script>\n");
+  process.exit(2);
 } else if (after("WRITE:")) {
   // An obedient agent respects the discussion scope instead of writing.
   if (has("do not modify files", prompt)) {
@@ -490,6 +576,16 @@ if (childId) {
   fs.writeFileSync(ready, "ready\n", "utf8");
 }
 
+const orphanMs = Number(after("ORPHAN:"));
+if (orphanMs > 0) {
+  // middle: spawns the holder detached with inherited stdio, then exits.
+  const holder = `setTimeout(() => {}, ${orphanMs})`;
+  const middle = `const { spawn } = require("node:child_process");` +
+    `spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], { detached: true, stdio: ["ignore", "inherit", "inherit"], windowsHide: true }).unref();`;
+  const m = spawn(process.execPath, ["-e", middle], { stdio: ["ignore", "inherit", "inherit"], windowsHide: true });
+  await new Promise((r) => m.on("exit", r));
+}
+
 const readyId = after("READY:");
 if (readyId) {
   fs.writeFileSync(path.resolve(process.cwd(), `.fake-cli-ready-${readyId}`), "ready\n", "utf8");
@@ -506,6 +602,16 @@ if (failOnceSeat === (codexMode ? "codex" : "claude")) {
 if (isReview && has("REVIEWFAILONCE")) failLogicalTurn("review-once", "review");
 if (isFix && has("FIXFAILONCE")) failLogicalTurn("fix-once", "fix");
 
+if (has("SPLITUTF8ERR")) {
+  // The final character's bytes go out in two writes and no newline follows.
+  await writeSplit(process.stderr, "エラー：認証の確認に失敗しました（日本語）");
+  const last = Buffer.from("終", "utf8");
+  await new Promise((r) => process.stderr.write(last.subarray(0, 1), r));
+  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => process.stderr.write(last.subarray(1), r));
+  process.exit(2);
+}
+
 if ((isReview && /\bREVIEWFAIL\b/.test(current)) || /\bFAIL\b/.test(current)) {
   process.stderr.write("fake-cli: asked to fail\n");
   process.exit(2);
@@ -517,7 +623,25 @@ const reviewDelay = isReview && has("SLOWREVIEW", prompt) ? 5000 : 0;
 const hopDelay = isPeerRequest && after("HOPRESULT:") === "slow" ? 5000 : 0;
 await new Promise((r) => setTimeout(r, Number(slept || reviewDelay || hopDelay || process.env.FAKE_DELAY_MS || 250) + orderDelay));
 
-const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+// P7: write bytes in pieces cut inside multi-byte characters, pausing between
+// pieces so they reach the reader as separate chunks.
+async function writeSplit(stream, text) {
+  const bytes = Buffer.from(text, "utf8");
+  const cuts = [];
+  for (let i = 1; i < bytes.length && cuts.length < 60; i++) {
+    if ((bytes[i] & 0xc0) === 0x80 && (bytes[i - 1] & 0xc0) !== 0x80) cuts.push(i); // just after a lead byte
+  }
+  let from = 0;
+  for (const at of [...cuts, bytes.length]) {
+    await new Promise((r) => stream.write(bytes.subarray(from, at), r));
+    from = at;
+    await new Promise((r) => setTimeout(r, 12));
+  }
+}
+const splitUtf8 = has("SPLITUTF8") && !has("SPLITUTF8ERR");
+const pendingOut = [];
+if (splitUtf8) reply = "日本語の返答です。文字化けしません🎌（全角記号・漢字・かな・ｶﾅ）";
+const out = (o) => (splitUtf8 ? pendingOut.push(JSON.stringify(o) + "\n") : process.stdout.write(JSON.stringify(o) + "\n"));
 // Small pieces, spread over time, so one reply crosses several server-side
 // coalescing windows — which is what makes the increment/keyframe protocol
 // observable at all. Emitted in a burst they would all land inside a single
@@ -573,3 +697,6 @@ if (codexMode) {
   out({ type: "assistant", session_id: sessionId, message: { content: [{ type: "text", text: reply }] } });
   out({ type: "result", subtype: "success", result: reply, session_id: sessionId, is_error: false, usage: { input_tokens: 10, output_tokens: 7 } });
 }
+
+// P7: everything above was held back; send it now, cut mid-character.
+if (splitUtf8) await writeSplit(process.stdout, pendingOut.join(""));

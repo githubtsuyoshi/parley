@@ -23,8 +23,13 @@ import { normalizeHopBudget, requireRoomHopBudget, requireMessageHopBudget,
   snapshotAccounting, newCapEdges } from "./lib/budget-policy.mjs";
 import { createCausalCoordinator as coordinateCausal } from "./lib/causal-coordinator.mjs";
 import { relayAllowanceNote } from "./lib/budget-prompts.mjs";
+import { VERIFIED_CODEX_TALK_RESUME, parseCodexVersion, talkResumeVerified, codexConfigVerdict } from "./lib/codex-talk-resume.mjs";
 import { snapshotClientAssets } from "./lib/client-assets.mjs";
 import { claudeLoggedIn } from "./lib/claude-auth.mjs";
+import { utf8Collector, PS_UTF8_PREAMBLE } from "./lib/encoding.mjs";
+import { REAP_DEADLINE_MS, taskkillOutcome, posixKillOutcome, reapFailedText, runStopCommand } from "./lib/reap.mjs";
+import { BILLING_MODES, billingModeOf, subscriptionEnv, claudeAuthVerdict, codexLoginVerdict, billingArgsConflict,
+  claudeSettingsVerdict, codexBillingConfigVerdict } from "./lib/billing.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Keep the browser and backend on the same build. Previously the server read
@@ -283,7 +288,9 @@ const PROVIDERS = {
       // `--last` resumes "whatever ran most recently", which is not this room's
       // thread and not a durable identity.
       sentinelSessionRefs: ["--last"],
-      sentinelNote: "Note: {seat} did not report a thread id, so Parley will resume its most recent session (--last). Using {seat} outside Parley at the same time could cross threads.",
+      // Hardening P4: never fall back to `--last` (it can pick up another
+      // room's or another tool's session). A turn without an id keeps none.
+      sentinelNote: "Note: {seat} did not report a conversation id, so Parley will start a new conversation on its next turn rather than guess with --last.",
       sessionFixedFields: ["sandbox"],
       resetOnRoomModeChange: true,
     },
@@ -652,6 +659,130 @@ function effectiveClaudePermissionMode(cfg, roomMode) {
   return configured === "auto" ? (roomMode === "work" ? "acceptEdits" : "default") : configured;
 }
 
+// Hardening (P2): a Talk room is read-only for Claude. Every Talk turn runs
+// under --permission-mode plan, so any seat setting that would widen that is a
+// conflict. The config API refuses to save one, and claudeSend refuses to
+// launch with one — a room.json written by an older build, or edited by hand,
+// may still carry it. The seat stays stopped until the setting is fixed or the
+// room is switched to Work.
+function claudeTalkConflict(cfg) {
+  const pm = cfg && cfg.permissionMode;
+  if (pm === "acceptEdits" || pm === "bypassPermissions") {
+    return `permission mode "${pm}" is not allowed in a Talk room — Talk is read-only. ` +
+      "Set the Claude seat to room default or plan, or switch the room to Work";
+  }
+  if (cliArgValue((cfg && cfg.extraArgs) || [], "--permission-mode") !== null) {
+    return "--permission-mode in Extra CLI args is not allowed in a Talk room — Talk is read-only";
+  }
+  return null;
+}
+
+// Hardening (P3): a Talk room is read-only for Codex too. A fresh Talk turn is
+// `codex -c approval_policy="never" exec --sandbox read-only`. `exec resume`
+// takes no --sandbox, so a Talk room resumes only when all of these hold:
+//   - the session was made by a read-only Talk turn that reported an explicit
+//     thread id (origin "talk-ro"; never a Work session, never `--last`);
+//   - the Codex CLI version and OS are ones where a resumed read-only turn was
+//     checked to be denied writes (CODEX_TALK_RESUME_VERIFIED);
+// and the resume pins both settings: -c sandbox_mode="read-only" and
+// -c approval_policy="never". Otherwise the turn starts a new conversation
+// and the room is told. Seat settings that would widen the sandbox, change
+// approvals, switch profile or config, or add writable roots are conflicts —
+// refused on save, at launch and by the health check, as for Claude (P2).
+//
+// The verified list and the other conditions live in lib/codex-talk-resume.mjs
+// (Codex CLI 0.171.0 on Windows 10, default config, checked with
+// verify_codex_talk_resume.py on 2026-11-29). There is no environment
+// override: only the test suites, which start Parley with
+// `node --import test/test-hooks.mjs`, can substitute the list and the
+// config file, through globalThis.__parleyTestHooks.
+const TEST_HOOKS = globalThis.__parleyTestHooks || null;
+// Test hook only (UI audit r2): serve a deliberately broken app.js so the
+// browser injection test can show that its detectors catch a real slip.
+if (TEST_HOOKS && Array.isArray(TEST_HOOKS.uiPatch)) {
+  const asset = UI_SNAPSHOT.assets.get("/ui/app.js");
+  let text = asset.body.toString("utf8");
+  for (const [find, replace] of TEST_HOOKS.uiPatch) {
+    if (!text.includes(find)) throw new Error(`test uiPatch: "${find}" not found in app.js`);
+    text = text.replace(find, replace);
+  }
+  asset.body = Buffer.from(text, "utf8");
+}
+const CODEX_TALK_RESUME_VERIFIED = (TEST_HOOKS && TEST_HOOKS.codexTalkResumeVerified) || VERIFIED_CODEX_TALK_RESUME;
+function codexConfigFile() {
+  if (TEST_HOOKS && TEST_HOOKS.codexConfigFile) return TEST_HOOKS.codexConfigFile;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return path.join(home, "config.toml");
+}
+function readCodexConfig() {
+  try { return fs.readFileSync(codexConfigFile(), "utf8"); }
+  catch (e) { return e && e.code === "ENOENT" ? null : undefined; }
+}
+const CODEX_TALK_PINS = ["-c", 'approval_policy="never"'];
+const codexVersionCache = new Map();
+// `track` (P6 handoff from P5): run the probe on the seat's run so Stop
+// reaches it. A stopped probe is not cached.
+async function codexCliVersion(spec, track = null) {
+  if (!spec || spec.error) return null;
+  let stamp = "";
+  try { stamp = String(fs.statSync(spec.pre[0] || spec.cmd).mtimeMs); } catch { /* PATH name */ }
+  const key = [spec.cmd, ...spec.pre, stamp].join("\0");
+  if (codexVersionCache.has(key)) return codexVersionCache.get(key);
+  const r = await runCli(spec, ["--version"], { cwd: os.tmpdir(), timeoutMs: 15000, input: "", env: subscriptionEnv(process.env),
+    ...(track ? { room: track.room, agent: track.seat } : {}) });
+  if (r.stopped) throw new AdapterError(stoppedMessage(track ? track.seat : "codex", r), { stopped: true });
+  const version = parseCodexVersion(r.code, r.stdout);
+  codexVersionCache.set(key, version);
+  return version;
+}
+// { ok, why } -- may this Talk turn resume? `why` names the first failed condition.
+async function codexTalkResumeVerdict(spec, cfg, inputDir, track = null) {
+  if ((cfg.extraArgs || []).length) return { ok: false, key: "extra-args", why: "the seat has Extra CLI args" };
+  if (inputDir) return { ok: false, key: "attachment", why: "this turn carries attachments (--add-dir)" };
+  const version = await codexCliVersion(spec, track);
+  if (!talkResumeVerified(version, process.platform, CODEX_TALK_RESUME_VERIFIED)) {
+    return { ok: false, key: `version:${version || "unknown"}`,
+      why: CODEX_TALK_RESUME_VERIFIED.length
+        ? `resuming read-only is not verified for Codex CLI ${version || "(unknown version)"} on ${process.platform}`
+        : "resuming read-only is not enabled in this build" };
+  }
+  const config = codexConfigVerdict(readCodexConfig());
+  if (!config.ok) return { ok: false, key: "config", why: "the Codex configuration does not match the verified setup" };
+  return { ok: true, key: "ok", why: "" };
+}
+function codexTalkConflict(cfg) {
+  const sandbox = (cfg && cfg.sandbox) || "read-only";
+  if (sandbox !== "read-only") {
+    return `sandbox "${sandbox}" is not allowed in a Talk room — Talk is read-only. ` +
+      "Set the Codex seat's sandbox to read-only, or switch the room to Work";
+  }
+  // Allowlist: none. Any extra flag could change the sandbox, approvals or
+  // configuration of a launch that was verified without one.
+  const extra = ((cfg && cfg.extraArgs) || []).map((v) => String(v));
+  if (extra.length) {
+    return `Extra CLI args (${extra.slice(0, 3).join(" ")}${extra.length > 3 ? " …" : ""}) are not allowed in a Talk room — ` +
+      "Talk runs Codex only with the verified read-only launch; clear them, or switch the room to Work";
+  }
+  return null;
+}
+
+function noteCodexTalkFresh(room, agent, why) {
+  appendEntry(room, {
+    kind: "system", author: "system",
+    text: `ℹ ${agent} starts a new conversation (${why}), so it re-reads the room instead of resuming.`,
+    meta: { agent, notice: "codex-talk-fresh" },
+  });
+}
+
+// One question for every place that must not start a CLI under a conflict.
+function talkConflict(room, seat, cfg) {
+  if (room.cfg.mode === "work") return null;
+  const pid = providerIdOf(room, seat);
+  if (pid === "claude") return claudeTalkConflict(cfg);
+  if (pid === "codex") return codexTalkConflict(cfg);
+  return null;
+}
+
 // Scheduling policy for full-access listeners. This predicate no longer
 // discards sessions: effective permission transitions are handled before
 // prompt composition, and consecutive protected turns resume Plan.
@@ -699,9 +830,14 @@ function applyAdapterSession(room, agent, res, epoch) {
   if (epoch !== undefined && epoch !== seatEpoch(room, agent)) return;
   // Retain the effective permissions of the session actually launched, not
   // merely the room default. Consecutive protected turns can resume Plan.
-  if (res.resetSession) room.state.agents[agent].sessionRef = null;
-  else if (res.sessionRef) {
+  if (res.resetSession) {
+    room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
+  } else if (res.sessionRef) {
     room.state.agents[agent].sessionRef = res.sessionRef;
+    // P3: where the session came from. Only "talk-ro" (made by a read-only
+    // Talk turn with an explicit thread id) may be resumed in a Talk room.
+    room.state.agents[agent].sessionOrigin = res.sessionOrigin ?? null;
     // Provenance, where the provider says its sessions carry it: a session
     // created under looser rules must never be silently resumed under
     // stricter ones, and the check on load is what enforces that.
@@ -866,13 +1002,128 @@ function resolveCommandUncached(cmd) {
 
 // ---------------------------------------------------------------- process runner
 
+// Returns what the OS said (P6 stage 1): { result: "sent" | "gone" | "failed", detail }.
+// "sent" is a request, not a confirmation -- runCli waits for the exit.
 function killTree(child) {
-  if (!child || !child.pid) return;
+  if (!child || !child.pid) return { result: "gone", detail: "no process" };
+  if (IS_WIN) {
+    const r = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true, timeout: 10000 });
+    return taskkillOutcome(r.status, r.error);
+  }
   try {
-    if (IS_WIN) spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore" });
-    else if (child.rtProcessGroup) process.kill(-child.pid, "SIGKILL");
+    if (child.rtProcessGroup) process.kill(-child.pid, "SIGKILL");
     else child.kill("SIGKILL");
-  } catch { /* already gone */ }
+    return posixKillOutcome(null);
+  } catch (e) {
+    return posixKillOutcome(e);
+  }
+}
+
+// The same request without blocking the server (P6 stage 1 r2): taskkill runs
+// as a child process, so a slow taskkill delays nothing else. POSIX kill is a
+// syscall and returns at once.
+// `lingerMs` is a test hook only: kill for real, then keep a stand-in "stop
+// command" process alive that long, as a slow taskkill can outlive the CLI.
+function killTreeAsync(child, { lingerMs = 0 } = {}) {
+  if (!child || !child.pid) return Promise.resolve({ result: "gone", detail: "no process" });
+  if (lingerMs > 0) {
+    const outcome = killTree(child);
+    return new Promise((resolve) => {
+      const p = spawn(process.execPath, ["-e", `setTimeout(() => {}, ${Number(lingerMs)})`], { stdio: "ignore", windowsHide: true });
+      p.on("error", () => resolve(outcome));
+      p.on("exit", () => resolve(outcome));
+    });
+  }
+  if (!IS_WIN) return Promise.resolve(killTree(child));
+  // P6 r4: lib/reap.mjs runStopCommand settles only when taskkill has exited
+  // (or never started) -- an 'error' after it started, e.g. a failed attempt
+  // to end an overrunning taskkill, keeps it tracked until its exit event.
+  return runStopCommand(() => spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }));
+}
+
+// Ask a CLI to stop, once (P6 stage 1). Every kill path goes through here:
+// Stop, Stop-everything, the timeout and a stop mark honoured at spawn. The
+// reap deadline starts NOW, when the stop is requested -- not when the kill
+// command finishes -- and the kill itself runs asynchronously.
+// P6 r3: while the stop command for a seat's CLI is still running, that seat
+// does not start a new CLI (room.killsInFlight), whatever the CLI did.
+function terminateChild(child, why) {
+  if (!child || child.rtTermination) return child && child.rtTermination;
+  const t = child.rtTermination = { why, at: Date.now(), kill: null };
+  const room = child.rtRoom, seat = child.rtSeat;
+  if (room && seat) room.killsInFlight.set(seat, (room.killsInFlight.get(seat) || 0) + 1);
+  if (typeof child.rtOnTerminate === "function") child.rtOnTerminate();
+  // Test hooks only: a kill command that is slow to start (slowKill) or slow
+  // to finish after the CLI is already gone (lingerKill), for one room each.
+  const hook = (name) => {
+    const list = TEST_HOOKS && TEST_HOOKS[name] ? [].concat(TEST_HOOKS[name]) : [];
+    const hit = list.find((h) => h.room === child.rtRoomName);
+    return hit ? hit.ms : 0;
+  };
+  const slow = hook("slowKill");
+  const lingerMs = hook("lingerKill");
+  const send = () => killTreeAsync(child, { lingerMs }).then((o) => {
+    t.kill = o;
+    if (room && seat) {
+      const left = (room.killsInFlight.get(seat) || 1) - 1;
+      if (left > 0) room.killsInFlight.set(seat, left); else room.killsInFlight.delete(seat);
+      settleUnreaped(room, seat);
+      broadcast(room, { type: "room", room: roomSummary(room) });
+    }
+  });
+  if (slow) setTimeout(send, slow); else send();
+  return t;
+}
+// An unreaped seat is cleared only when its CLI has closed AND no stop
+// command for it is still running (P6 r3).
+function settleUnreaped(room, seat) {
+  const u = room.unreaped.get(seat);
+  if (!u || !u.closed || room.killsInFlight.get(seat)) return;
+  room.unreaped.delete(seat);
+  appendEntry(room, { kind: "system", author: "system",
+    text: `${seat}'s earlier CLI has now exited and closed its output; ${seat} can start again. ` +
+      "(Parley cannot see a process that closed its output and kept running.)",
+    meta: { notice: "reap-confirmed", seat } });
+}
+const reapDeadlineMs = () => (TEST_HOOKS && TEST_HOOKS.reapDeadlineMs) || REAP_DEADLINE_MS;
+
+// A seat whose last process could not be confirmed gone does not start again
+// until it is (P6 stage 1). Cleared automatically when that process's pipes
+// finally close.
+function unreapedReason(room, seat) {
+  if (room && room.killsInFlight && room.killsInFlight.get(seat)) {
+    return `${seat} cannot start yet: Parley's stop command for its previous CLI is still running.`;
+  }
+  const u = room && room.unreaped && room.unreaped.get(seat);
+  return u ? `${seat} cannot start yet: its previous CLI (stopped at ${new Date(u.since).toLocaleTimeString()}) ` +
+    "has not been confirmed to have exited and closed its output. End it in Task Manager if it does not finish." : null;
+}
+// P6 stage 1: the stop notice says whether the exit was confirmed.
+function stoppedMessage(seat, r) {
+  return r && r.reapFailed
+    ? `${seat} was stopped by you — Parley could not confirm the CLI exited and closed its output`
+    : `${seat} was stopped by you — the CLI exited and closed its output`;
+}
+// Moving or deleting the room's folder under a CLI that may still be running
+// in it is refused too (P6 r2).
+function assertNoUnreaped(room) {
+  const seats = [...(room.unreaped || new Map()).keys()];
+  if (seats.length) {
+    throw Object.assign(new Error(`${seats.join(" and ")}'s earlier CLI has not been confirmed to have exited — ` +
+      "end it in Task Manager first"), { status: 409 });
+  }
+}
+// P6 r3: a stop command for this seat's previous CLI that is about to finish
+// is waited for briefly (a normal taskkill takes well under a second); one
+// that is still running after that keeps the seat closed (assertSeatReaped).
+const STOP_COMMAND_GRACE_MS = 3000;
+async function awaitStopCommands(room, seat) {
+  const until = Date.now() + STOP_COMMAND_GRACE_MS;
+  while (room.killsInFlight.get(seat) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+}
+function assertSeatReaped(room, seat) {
+  const why = unreapedReason(room, seat);
+  if (why) throw new AdapterError(why, { unreaped: true });
 }
 
 // `spawn()` reports a missing executable asynchronously through an `error`
@@ -905,7 +1156,7 @@ function launchDetached(command, args, options = {}) {
  * Spawn a CLI, feed `input` on stdin, stream stdout lines to onLine,
  * enforce a timeout. Registers the child on room.procs[agent] so /stop works.
  */
-function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
+function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent, env }) {
   return new Promise((resolve) => {
     if (spec.error) return resolve({ code: -1, stdout: "", stderr: spec.error, spawnError: true });
     const run = room && agent ? room.runs.get(agent) : null;
@@ -919,11 +1170,16 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
         timedOut: false, stopped: true, spawnError: false,
       });
     }
+    // P6 stage 1: never start a seat's process while its previous one may
+    // still be running. The adapters check first with a clearer message;
+    // this is the last line.
+    const blocked = room && agent ? unreapedReason(room, agent) : null;
+    if (blocked) return resolve({ code: -1, stdout: "", stderr: blocked, timedOut: false, stopped: false, spawnError: true, unreaped: true });
     let child;
     try {
       child = spawn(spec.cmd, [...spec.pre, ...args], {
         cwd,
-        env: process.env,
+        env: env || process.env,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         // A separate POSIX process group lets Stop/timeout terminate tools and
@@ -937,21 +1193,61 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
       });
     }
     child.rtProcessGroup = !IS_WIN;
+    child.rtRoomName = room ? room.name : null;
+    if (room && agent) { child.rtRoom = room; child.rtSeat = agent; } // P6 r3: kill bookkeeping
+    const launchMode = room ? room.cfg.mode : null; // P6 r2: a Work process keeps Work rights
     if (room && agent) room.procs.set(agent, child);
     if (run) {
       run.child = child;
       // Stop won the race by a hair: it marked the record between the boundary
       // check above and the process existing. Honour it now that there is
       // something to kill.
-      if (run.stopRequested) { child.rtStopped = true; killTree(child); }
+      if (run.stopRequested) child.rtStopped = true;
     }
 
     let stdout = "", stderr = "", buf = "", bufOverflow = false, timedOut = false, spawnErr = null;
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, timeoutMs || 300000);
+    // P6 stage 1. `settled`: this call has resolved (normally, or because the
+    // reap deadline passed). `exited`: the process itself ended ('exit'),
+    // which on Windows can happen while a descendant still holds its pipes.
+    let settled = false, exited = false, reapTimer = null;
+    const timer = setTimeout(() => { timedOut = true; terminateChild(child, "timeout"); }, timeoutMs || 300000);
+    child.rtOnTerminate = () => {
+      if (reapTimer || settled) return;
+      reapTimer = setTimeout(onReapDeadline, reapDeadlineMs());
+    };
+    const outcome = (code) => ({
+      code: spawnErr ? -1 : code,
+      stdout, stderr: spawnErr ? String(spawnErr.message) : stderr,
+      timedOut,
+      stopped: !!child.rtStopped,
+      spawnError: !!spawnErr,
+    });
+    // The deadline passed with no confirmed exit: release the turn (never wait
+    // forever), remember the seat as unreaped, and say so in the transcript.
+    function onReapDeadline() {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const t = child.rtTermination || { why: "stop", kill: null };
+      const failure = { exited, kill: t.kill, why: t.why, pid: child.pid };
+      if (room && agent) {
+        if (room.procs.get(agent) === child) room.procs.delete(agent);
+        if (run && run.child === child) run.child = null;
+        room.unreaped.set(agent, { pid: child.pid, since: t.at || Date.now(), exited, mode: launchMode, child });
+        appendEntry(room, { kind: "system", author: "system", text: reapFailedText(agent, t.why === "timeout" ? { ...failure, why: "timeout" } : failure),
+          meta: { notice: "reap-failed", seat: agent, warning: true } });
+        broadcast(room, { type: "room", room: roomSummary(room) });
+      }
+      resolve({ ...outcome(-1), reapFailed: failure });
+    }
+    if (run && run.stopRequested) terminateChild(child, "stop");
 
     child.on("error", (e) => { spawnErr = e; });
-    child.stdout.on("data", (d) => {
-      const s = d.toString("utf8");
+    child.on("exit", () => { exited = true; });
+    // P7: one decoder per stream, so a character split across chunks survives.
+    const outText = utf8Collector(), errText = utf8Collector();
+    const takeStdout = (s) => {
+      if (!s) return;
       if (stdout.length < 20_000_000) stdout += s;
       buf += s;
       let i;
@@ -963,20 +1259,34 @@ function runCli(spec, args, { cwd, timeoutMs, input, onLine, room, agent }) {
         if (onLine) { try { onLine(line.trim()); } catch { /* tolerate bad line */ } }
       }
       if (buf.length > MAX_CLI_LINE_BYTES) { buf = ""; bufOverflow = true; }
+    };
+    const takeStderr = (s) => { if (s && stderr.length < 2_000_000) stderr += s; };
+    child.stdout.on("data", (d) => {
+      if (settled) return; // a turn already given up on reads nothing more
+      takeStdout(outText.write(d));
     });
-    child.stderr.on("data", (d) => { if (stderr.length < 2_000_000) stderr += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { if (!settled) takeStderr(errText.write(d)); });
     child.on("close", (code) => {
       clearTimeout(timer);
+      clearTimeout(reapTimer);
+      if (settled) {
+        // Confirmed after all: the process and every pipe holder are gone.
+        const u = room && agent && room.unreaped.get(agent);
+        if (u && u.child === child) {
+          u.closed = true;
+          settleUnreaped(room, agent); // waits for the stop command too (P6 r3)
+          broadcast(room, { type: "room", room: roomSummary(room) });
+        }
+        return;
+      }
+      settled = true;
+      // P7: flush what each decoder still holds before the last line is read.
+      takeStdout(outText.end());
+      takeStderr(errText.end());
       if (room && agent && room.procs.get(agent) === child) room.procs.delete(agent);
       if (run && run.child === child) run.child = null;
       if (!bufOverflow && buf.trim() && onLine) { try { onLine(buf.trim()); } catch { /* ignore */ } }
-      resolve({
-        code: spawnErr ? -1 : code,
-        stdout, stderr: spawnErr ? String(spawnErr.message) : stderr,
-        timedOut,
-        stopped: !!child.rtStopped,
-        spawnError: !!spawnErr,
-      });
+      resolve(outcome(code));
     });
     // A prompt too large for the OS pipe buffer stays pending in libuv. If the
     // child exits first — a logged-out CLI, a rejected flag, or the Stop above
@@ -1063,6 +1373,28 @@ function retireOutdatedSession(room, agent, turnScope = {}) {
   if (seat.sessionRef && (permissionChanged || briefingVersionOf(room, agent) < PROMPT_RETIRE_BELOW)) {
     room.state.agents[agent].sessionRef = null;
     saveState(room);
+  }
+  // P4: `--last` is a guess, not an identity. A stored one (written by an
+  // older build) is never resumed, in Work or Talk.
+  if (seat.sessionRef === "--last" && providerIdOf(room, agent) === "codex") {
+    room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
+    saveState(room);
+    appendEntry(room, {
+      kind: "system", author: "system",
+      text: `ℹ ${agent} starts a new conversation: its saved session had no conversation id (--last), and Parley no longer guesses which session to resume.`,
+      meta: { agent, notice: "codex-last-dropped" },
+    });
+  }
+  // P3: Talk resumes only a session made by a read-only Talk turn. A session
+  // left from Work, one of unknown origin, or a legacy `--last` is dropped
+  // here, and the room is told the conversation is new.
+  if (seat.sessionRef && room.cfg.mode !== "work" && providerIdOf(room, agent) === "codex" &&
+      (seat.sessionOrigin !== "talk-ro" || seat.sessionRef === "--last")) {
+    room.state.agents[agent].sessionRef = null;
+    room.state.agents[agent].sessionOrigin = null;
+    saveState(room);
+    noteCodexTalkFresh(room, agent, "its earlier session was not started read-only in Talk");
   }
 }
 
@@ -1346,8 +1678,23 @@ function codexItemLabel(item) {
 
 /** Claude Code CLI: print mode + stream-json for live partial text. */
 async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
+  await awaitStopCommands(room, seat); // P6 r3
+  assertSeatReaped(room, seat); // P6 stage 1
   const cfg = room.cfg.agents[seat];
-  const protectedTurn = !!(discussion || readOnly);
+  const talkRoom = room.cfg.mode !== "work";
+  if (talkRoom) {
+    const conflict = claudeTalkConflict(cfg);
+    if (conflict) throw new AdapterError(`Claude seat "${seat}" was not started: ${conflict}`);
+  }
+  const launch = await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
+  // Every Talk turn — ordinary, resumed or listener — is protected, so it runs
+  // under Plan. For a seat without Full access (the only kind Talk allows),
+  // Plan is a flag on the same native session, so the session scope and
+  // resume behaviour are unchanged.
+  const protectedTurn = talkRoom || !!(discussion || readOnly);
   const permissionConfigScope = effectiveClaudePermissionMode(cfg, room.cfg.mode);
   const sessionScope = claudeSessionScope(room, seat, protectedTurn);
   const sess = room.state.agents[seat].sessionRef;
@@ -1438,13 +1785,15 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
     }
   };
 
+  assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
   const r = await runCli(resolveCommand(cfg.command), args, {
-    cwd: workDir(room), timeoutMs: seatTimeout(room, "claude"), input, onLine, room, agent: "claude",
+    cwd: workDir(room), timeoutMs: seatTimeout(room, seat), input, onLine, room, agent: seat, // P5: this seat, whatever its name
+    env: launch.env, // P1: the environment the sign-in check ran with
   });
 
-  if (r.stopped) throw new AdapterError("claude was stopped by you", { stopped: true });
-  if (r.timedOut) throw new AdapterError(`claude timed out after ${Math.round(seatTimeout(room, "claude") / 1000)}s — raise "Timeout" in Settings if it needs longer`);
-  if (r.spawnError) throw new AdapterError(`could not launch claude (command: "${cfg.command}") — ${r.stderr}`);
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
+  if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
+  if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`claude (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
       resumeFailed: !!sess && missingNativeSession(room, seat, r),
@@ -1466,21 +1815,60 @@ async function claudeSend(room, { seat = "claude", prompt, briefing, onStream, o
 
 /** Codex CLI: exec mode + JSONL events; final text via --output-last-message. */
 async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onActivity, images = [], inputDir = null, allowEmpty = false }) {
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
+  await awaitStopCommands(room, seat); // P6 r3
+  assertSeatReaped(room, seat); // P6 stage 1
   const cfg = room.cfg.agents[seat];
-  const sess = room.state.agents[seat].sessionRef;
+  const talkRoom = room.cfg.mode !== "work";
+  if (talkRoom) {
+    const conflict = codexTalkConflict(cfg);
+    if (conflict) throw new AdapterError(`Codex seat "${seat}" was not started: ${conflict}`);
+  }
+  const launch = await requireSubscription(room, seat, resolveCommand(cfg.command)); // P1
+  // P3: in Talk, resume only a "talk-ro" session with an explicit id, and only
+  // under the verified conditions (version, OS, config, launch shape).
+  const saved = room.state.agents[seat];
+  const spec = resolveCommand(cfg.command);
+  const verdict = talkRoom ? await codexTalkResumeVerdict(spec, cfg, inputDir, { room, seat }) : { ok: false, key: "work" };
+  let sess = saved.sessionRef;
+  if (talkRoom && sess && (saved.sessionOrigin !== "talk-ro" || sess === "--last")) sess = null;
+  if (talkRoom && !verdict.ok) {
+    const dropping = !!sess;
+    sess = null;
+    // Say it once per seat and reason, and whenever it costs a live session.
+    if (dropping || saved.talkResumeUnverified !== verdict.key) {
+      saved.talkResumeUnverified = verdict.key;
+      saveState(room);
+      appendEntry(room, {
+        kind: "system", author: "system",
+        text: `ℹ ${seat} starts a new conversation in Talk: ${verdict.why}, so it cannot be resumed read-only.`,
+        meta: { agent: seat, notice: "codex-talk-unverified", reason: verdict.key },
+      });
+    }
+  }
   const extraArgs = checkedExtraArgs(room, seat, cfg.extraArgs);
   const tmp = path.join(os.tmpdir(), `parley-codex-${crypto.randomUUID()}.txt`);
 
   // Work rooms upgrade the default read-only sandbox; explicit settings win.
-  const sandbox = room.cfg.mode === "work" && (cfg.sandbox || "read-only") === "read-only"
-    ? "workspace-write" : (cfg.sandbox || "read-only");
+  // Talk is always read-only (P3).
+  const sandbox = talkRoom ? "read-only"
+    : (cfg.sandbox || "read-only") === "read-only" ? "workspace-write" : (cfg.sandbox || "read-only");
 
   // --add-dir is a global Codex option. Global placement works for both fresh
   // `exec` and `exec resume`; resume rejects it after the subcommand. The root
   // is an isolated per-invocation copy because Codex grants it write access.
   const args = inputDir ? ["--add-dir", inputDir] : [];
-  if (sess === "--last") args.push("exec", "resume", "--last");
-  else if (sess) args.push("exec", "resume", sess);
+  // P1: with subscription billing, pin the built-in OpenAI provider so no
+  // config profile can route the turn to an API-key provider.
+  if (billingGuarded(room, seat)) args.push(...CODEX_PROVIDER_PIN);
+  // P3: Talk pins approvals (and, on resume, the sandbox) as global options.
+  if (talkRoom) args.push(...CODEX_TALK_PINS);
+  if (talkRoom && sess) args.push("-c", 'sandbox_mode="read-only"');
+  // P4: never `resume --last`; a session without an id is not resumed.
+  if (sess === "--last") sess = null;
+  if (sess) args.push("exec", "resume", sess);
   else args.push("exec", "--sandbox", sandbox, "-C", workDir(room));
   // Fresh `codex exec --image` is variadic, whereas `exec resume --image`
   // consumes one path. Put the image flags before a known option so --json
@@ -1494,6 +1882,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
 
   const input = briefing ? briefing + "\n\n---\n\n" + prompt : prompt;
   let threadRef = sess || null, acc = "", lastMsg = null, usage = null;
+  let startedThread = null; // P3: only the formal thread.started id counts for Talk
   const seenItems = new Set();
   const onLine = (line) => {
     if (!line.startsWith("{")) return;
@@ -1501,7 +1890,7 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     if (obj.type === "turn.completed" && obj.usage) {
       usage = { out: obj.usage.output_tokens, reasoning: obj.usage.reasoning_output_tokens };
     }
-    if (obj.type === "thread.started" && obj.thread_id) threadRef = obj.thread_id;
+    if (obj.type === "thread.started" && obj.thread_id) { threadRef = obj.thread_id; startedThread = obj.thread_id; }
     else if (obj.thread_id && (!threadRef || threadRef === "--last")) threadRef = obj.thread_id;
     else if (obj.msg && obj.msg.type === "session_configured" && obj.msg.session_id) threadRef = obj.msg.session_id;
     const item = obj.item;
@@ -1528,17 +1917,19 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
     }
   };
 
-  const r = await runCli(resolveCommand(cfg.command), args, {
-    cwd: workDir(room), timeoutMs: seatTimeout(room, "codex"), input, onLine, room, agent: "codex",
+  assertLaunchUnchanged(room, seat, launch); // P1: nothing changed since the sign-in check
+  const r = await runCli(spec, args, {
+    cwd: workDir(room), timeoutMs: seatTimeout(room, seat), input, onLine, room, agent: seat, // P5: this seat, whatever its name
+    env: launch.env, // P1: the environment the sign-in check ran with
   });
 
   let fileText = null;
   try { fileText = fs.readFileSync(tmp, "utf8").trim() || null; } catch { /* no file */ }
   try { fs.unlinkSync(tmp); } catch { /* ignore */ }
 
-  if (r.stopped) throw new AdapterError("codex was stopped by you", { stopped: true });
-  if (r.timedOut) throw new AdapterError(`codex timed out after ${Math.round(seatTimeout(room, "codex") / 1000)}s — raise "Timeout" in Settings if it needs longer`);
-  if (r.spawnError) throw new AdapterError(`could not launch codex (command: "${cfg.command}") — ${r.stderr}`);
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
+  if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
+  if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
     throw new AdapterError(`codex (command: "${cfg.command}") exited with code ${r.code}${stderrTail(r)}`, {
       resumeFailed: !!sess && missingNativeSession(room, seat, r),
@@ -1546,7 +1937,20 @@ async function codexSend(room, { seat = "codex", prompt, briefing, onStream, onA
   }
   const text = fileText ?? lastMsg ?? (acc || null);
   if (!text && !allowEmpty) throw new AdapterError("codex returned an empty reply");
-  return { text: text || "", emptyReply: !text, sessionRef: threadRef || "--last", sentinelThread: !threadRef || threadRef === "--last", usage };
+  // P3: a Talk session is kept only with an explicit thread id and only where
+  // resuming it read-only is verified; otherwise the next Talk turn is fresh.
+  if (talkRoom) {
+    if (startedThread && startedThread !== "--last" && verdict.ok) {
+      return { text: text || "", emptyReply: !text, sessionRef: startedThread, sessionOrigin: "talk-ro", sentinelThread: false, usage };
+    }
+    return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: false, usage };
+  }
+  // P4: without a concrete thread id this turn keeps no session, so the next
+  // one starts fresh instead of resuming "whatever ran last".
+  if (!threadRef || threadRef === "--last") {
+    return { text: text || "", emptyReply: !text, sessionRef: null, resetSession: true, sentinelThread: true, usage };
+  }
+  return { text: text || "", emptyReply: !text, sessionRef: threadRef, sessionOrigin: "work", sentinelThread: false, usage };
 }
 
 // `auto` is Parley's "follow the room", matching Claude's field, rather than one
@@ -1576,6 +1980,11 @@ function effectiveGeminiApprovalMode(cfg, roomMode) {
  *    listener turns need — the same role Claude's Plan mode plays.
  */
 async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, onActivity, discussion, readOnly, images = [], inputDir = null, allowEmpty = false }) {
+  // P6 r4: wait for the previous stop command FIRST, then read the seat's
+  // settings, so the sign-in snapshot and the launch arguments come from the
+  // same settings (a change saved during the wait is the one that applies).
+  await awaitStopCommands(room, seat); // P6 r3
+  assertSeatReaped(room, seat); // P6 stage 1
   const cfg = room.cfg.agents[seat];
   const protectedTurn = !!(discussion || readOnly);
   const sess = room.state.agents[seat].sessionRef;
@@ -1630,7 +2039,7 @@ async function geminiSend(room, { seat = "gemini", prompt, briefing, onStream, o
     } catch { /* not a single JSON document; fall through to the raw text */ }
   }
 
-  if (r.stopped) throw new AdapterError(`${seat} was stopped by you`, { stopped: true });
+  if (r.stopped) throw new AdapterError(stoppedMessage(seat, r), { stopped: true });
   if (r.timedOut) throw new AdapterError(`${seat} timed out after ${Math.round(seatTimeout(room, seat) / 1000)}s — raise "Timeout" in Settings if it needs longer`);
   if (r.spawnError) throw new AdapterError(`could not launch ${seat} (command: "${cfg.command}") — ${r.stderr}`);
   if (r.code !== 0) {
@@ -1945,6 +2354,8 @@ function loadRoom(name, seatChoice, create = false) {
     // fence. See applyAdapterSession.
     cfgEpoch: {},
     busy: new Map(),      // agent -> { startedAt, runId }
+    unreaped: new Map(),  // seat -> { pid, since, exited, mode, closed, child } (P6 stage 1)
+    killsInFlight: new Map(), // seat -> stop commands still running (P6 r3)
     streams: new Map(),   // agent -> coalesced live-reply state, see streamText
     // agent -> Set<resolve>. Hops, causal returns, catch-up returns and pair
     // steps used to poll for a free seat on 150/500ms timers, adding up to half
@@ -2457,7 +2868,127 @@ const AUTH_HINTS = {
     how: "Run `gemini` once in a terminal and complete the login, or set GEMINI_API_KEY.",
   },
 };
-const AUTH_ENV = { gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"], claude: ["ANTHROPIC_API_KEY"], codex: ["OPENAI_API_KEY"] };
+const AUTH_ENV = { gemini: ["GEMINI_API_KEY", "GOOGLE_API_KEY"] };
+
+// Hardening P1 (lib/billing.mjs): Claude and Codex seats stay on the user's
+// subscription unless the room explicitly allows API billing.
+function billingGuarded(room, seat) {
+  const pid = providerIdOf(room, seat);
+  return (pid === "claude" || pid === "codex") && billingModeOf(room.cfg) === "subscription";
+}
+function childEnvFor(room, seat) {
+  return billingGuarded(room, seat) ? subscriptionEnv(process.env) : process.env;
+}
+// The settings layers each CLI reads (P1 review r2). Labels are generic so no
+// path reaches the transcript. Test suites redirect the user and managed
+// layers through test/test-hooks.mjs.
+function readLayer(file) {
+  try { return fs.readFileSync(file, "utf8"); }
+  catch (e) { return e && (e.code === "ENOENT" || e.code === "ENOTDIR") ? null : undefined; }
+}
+function foldersUp(dir) {
+  const out = [];
+  let cur = path.resolve(dir);
+  for (;;) { out.push(cur); const up = path.dirname(cur); if (up === cur) break; cur = up; }
+  return out;
+}
+function claudeSettingsLayers(cwd) {
+  const userDir = (TEST_HOOKS && TEST_HOOKS.claudeConfigDir) || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  const managed = (TEST_HOOKS && TEST_HOOKS.claudeManagedSettings) || (
+    process.platform === "win32" ? path.join(process.env.ProgramData || "C:\\ProgramData", "ClaudeCode", "managed-settings.json")
+      : process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json"
+        : "/etc/claude-code/managed-settings.json");
+  const files = [{ label: "user", text: readLayer(path.join(userDir, "settings.json")) },
+    { label: "managed policy", text: readLayer(managed) }];
+  for (const dir of foldersUp(cwd)) {
+    for (const name of ["settings.json", "settings.local.json"]) {
+      files.push({ label: "project", text: readLayer(path.join(dir, ".claude", name)) });
+    }
+  }
+  return files;
+}
+function codexConfigLayers(cwd) {
+  const files = [{ label: "user", text: readCodexConfig() }];
+  for (const dir of foldersUp(cwd)) files.push({ label: "project", text: readLayer(path.join(dir, ".codex", "config.toml")) });
+  return files;
+}
+// With subscription billing Codex is pinned to the built-in OpenAI provider,
+// for the sign-in check and the turn alike.
+const CODEX_PROVIDER_PIN = ["-c", 'model_provider="openai"'];
+
+// Ask the very executable, with the very environment and folder a turn would
+// use, how it is signed in. { ok, reason }. Never cached: a login can change
+// between turns, and an old success must not launch a new one.
+// `track` (P5): the check runs as part of this seat's turn, so its process is
+// registered on the seat's run and Stop / the run's stop mark reach it.
+async function subscriptionVerdict(room, seat, spec, env = childEnvFor(room, seat), { track = false } = {}) {
+  if (!billingGuarded(room, seat)) return { ok: true, reason: "API billing allowed for this room" };
+  if (!spec || spec.error) return { ok: false, reason: (spec && spec.error) || "command not found" };
+  const pid = providerIdOf(room, seat);
+  // Extra CLI args the check does not see could change the sign-in or the
+  // settings the turn loads; only an allowlist runs with subscription billing.
+  const argsConflict = billingArgsConflict(pid, room.cfg.agents[seat].extraArgs);
+  if (argsConflict) return { ok: false, reason: argsConflict };
+  const cwd = workDir(room);
+  // Settings files can bring back a key or switch the provider; launch only
+  // under a configuration with none of that, and only if it can be read.
+  const layers = pid === "claude" ? claudeSettingsVerdict(claudeSettingsLayers(cwd))
+    : codexBillingConfigVerdict(codexConfigLayers(cwd));
+  if (!layers.ok) return { ok: false, reason: `${layers.reason}; Parley cannot confirm subscription billing` };
+  const args = pid === "claude" ? ["auth", "status", "--json"] : [...CODEX_PROVIDER_PIN, "login", "status"];
+  const r = await runCli(spec, args, { cwd, timeoutMs: 15000, input: "", env, ...(track ? { room, agent: seat } : {}) });
+  if (r.stopped) return { ok: false, stopped: true, reapFailed: r.reapFailed || null, reason: "stopped" };
+  const text = String(r.stdout || "").trim() ? r.stdout : r.stderr;
+  // A launch failure stays as actionable as on a turn: name the OS error.
+  const verdict = r.spawnError
+    ? { ok: false, reason: `could not launch ${pid}: ${String(r.stderr || "spawn failed").trim().slice(0, 200)}` }
+    : r.timedOut ? { ok: false, reason: `the ${pid} sign-in check timed out` }
+    : pid === "claude" ? claudeAuthVerdict(r.code, r.stdout) : codexLoginVerdict(r.code, text);
+  return verdict;
+}
+// The launch conditions a check vouches for. A turn launches only if they are
+// still exactly these when the CLI is spawned.
+// Everything a turn's argv and environment are built from: the room's
+// billing, mode and folder, the seat's whole configuration (permission mode,
+// sandbox, model, args, command ...) and the seat's settings generation.
+// For a subscription-guarded seat it also covers every settings layer the
+// check read (P1 review r3): a file added, removed or edited while the
+// sign-in check runs changes the fingerprint, and the turn is not launched.
+function settingsLayersFingerprint(room, seat) {
+  if (!billingGuarded(room, seat)) return null;
+  const cwd = workDir(room);
+  const files = providerIdOf(room, seat) === "claude" ? claudeSettingsLayers(cwd) : codexConfigLayers(cwd);
+  const h = crypto.createHash("sha256");
+  for (const { label, text } of files) {
+    h.update(label + "\0" + (text === null ? "absent" : typeof text === "string" ? "text\0" + text : "unreadable") + "\0");
+  }
+  return h.digest("hex");
+}
+function launchSnapshot(room, seat) {
+  return JSON.stringify({ billing: billingModeOf(room.cfg), mode: room.cfg.mode, cwd: workDir(room),
+    seat: room.cfg.agents[seat], epoch: seatEpoch(room, seat), layers: settingsLayersFingerprint(room, seat) });
+}
+// Checks the sign-in and returns { env, snapshot } for the launch. Call
+// assertLaunchUnchanged(room, seat, launch) right before spawning.
+async function requireSubscription(room, seat, spec) {
+  const snapshot = launchSnapshot(room, seat);
+  const env = childEnvFor(room, seat);
+  const v = await subscriptionVerdict(room, seat, spec, env, { track: true });
+  if (v.stopped) throw new AdapterError(stoppedMessage(seat, v), { stopped: true });
+  if (!v.ok) {
+    throw new AdapterError(`${seat} was not started: ${v.reason}. Parley keeps Claude and Codex on your subscription — ` +
+      "sign in with the subscription, or set this room's billing to \"api\" to allow API billing.");
+  }
+  const launch = { env, snapshot };
+  assertLaunchUnchanged(room, seat, launch);
+  return launch;
+}
+function assertLaunchUnchanged(room, seat, launch) {
+  if (launchSnapshot(room, seat) !== launch.snapshot) {
+    throw new AdapterError(`${seat} was not started: the room's billing, this seat's launch settings or a CLI settings file changed ` +
+      "while its sign-in was being checked, so nothing was launched. Send the message again.");
+  }
+}
 
 async function seatHealth(room, seat) {
   const cfg = room.cfg.agents[seat];
@@ -2469,6 +3000,23 @@ async function seatHealth(room, seat) {
     };
   }
   const pid = providerIdOf(room, seat);
+  // P2: a Talk room whose Claude seat would widen Plan must not start the CLI
+  // at all — not even `claude auth status` — until the seat is fixed.
+  // P3: the same holds for Codex.
+  const conflict = talkConflict(room, seat, cfg);
+  if (conflict) {
+    return { ok: false, stage: "config", detail: conflict,
+      how: `Open the room settings and make the ${PROVIDERS[pid].label} seat read-only, or switch the room to Work.` };
+  }
+  // P1: Claude and Codex are checked exactly as a turn checks them.
+  if (billingGuarded(room, seat)) {
+    const v = await subscriptionVerdict(room, seat, spec);
+    if (!v.ok) {
+      return { ok: false, stage: "billing", detail: v.reason,
+        how: `${AUTH_HINTS[pid].how} Parley uses only a subscription login here; to allow API billing, set this room's billing to "api".` };
+    }
+    return { ok: true, stage: "ready", detail: spec.via };
+  }
   const hint = AUTH_HINTS[pid];
   if (hint) {
     const envKey = (AUTH_ENV[pid] || []).find((k) => process.env[k]);
@@ -2532,6 +3080,13 @@ function roomSummary(room) {
     // ordinary hop and lurk chain as much as a pair cycle.
     working: !!room.pairActive || room.exchanges > 0,
     busy: [...room.busy.keys()],
+    // P6 stage 1: Stop was asked for and the process is not confirmed gone yet.
+    stopping: [...room.runs.values()].filter((r) => r.stopRequested && room.busy.has(r.agent)).map((r) => r.agent),
+    // P6 r3: seats whose stop command (taskkill) has not finished yet.
+    stopCommands: [...(room.killsInFlight || new Map()).keys()],
+    // Seats whose last process could not be confirmed gone; they will not start.
+    unreaped: Object.fromEntries([...(room.unreaped || new Map())].map(([seat, u]) =>
+      [seat, { since: u.since, exited: !!u.exited, mode: u.mode || null }])),
     // Provenance rides alongside `busy` rather than replacing it: too much
     // already asks `busy.includes(agent)`, and those call sites only want the
     // yes/no. Anything that wants to show *what* a seat is answering reads
@@ -6571,7 +7126,9 @@ const STOP_SCOPES = new Set(["seat", "active", "queue", "all"]);
 function stopRun(room, run) {
   run.stopRequested = true;
   const child = run.child || room.procs.get(run.agent);
-  if (child) { child.rtStopped = true; killTree(child); }
+  if (child) { child.rtStopped = true; terminateChild(child, "stop"); }
+  // "Stop requested" is visible until the turn ends (P6 stage 1).
+  broadcast(room, { type: "room", room: roomSummary(room) });
 }
 
 // The runs the user could actually see when they clicked, as [{agent, runId}].
@@ -6661,7 +7218,7 @@ function handleStop(room, opts = {}) {
   for (const [seat, child] of room.procs) {
     if (room.runs.has(seat)) continue;
     child.rtStopped = true;
-    killTree(child);
+    terminateChild(child, "stop");
     count++;
   }
   return { stopped: count > 0, count, cancelled, stale: false, scope, agent: null };
@@ -6776,7 +7333,8 @@ try {
 }
 if ($picked) { Write-Output $picked }`;
       cmd = "powershell.exe";
-      args = ["-NoProfile", "-STA", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")];
+      // P7: UTF-8 output, or a Japanese folder name comes back in CP932.
+      args = ["-NoProfile", "-STA", "-EncodedCommand", Buffer.from(PS_UTF8_PREAMBLE + script, "utf16le").toString("base64")];
     } else if (process.platform === "darwin") {
       cmd = "osascript";
       args = ["-e", 'POSIX path of (choose folder with prompt "Choose a project folder for this Parley room")'];
@@ -6794,17 +7352,19 @@ if ($picked) { Write-Output $picked }`;
     }
     child.rtProcessGroup = !IS_WIN;
     let out = "", err = "", timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; killTree(child); }, PICKER_TIMEOUT_MS);
-    child.stdout.on("data", (d) => { out += d.toString("utf8"); });
+    const timer = setTimeout(() => { timedOut = true; killTreeAsync(child); }, PICKER_TIMEOUT_MS);
+    const outText = utf8Collector(), errText = utf8Collector(); // P7
+    child.stdout.on("data", (d) => { out += outText.write(d); });
     // stderr is piped, so it must be read: an unread pipe fills its buffer and
     // blocks the picker until the timeout, which then looks like a cancel.
-    child.stderr.on("data", (d) => { err += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { err += errText.write(d); });
     child.on("error", (e) => {
       clearTimeout(timer);
       resolve({ error: `couldn't open a folder picker on this system (${e.message}) — type the path instead` });
     });
     child.on("close", (code) => {
       clearTimeout(timer);
+      out += outText.end(); err += errText.end(); // P7
       // How the process ended is judged before what it printed. A picker that
       // wrote a path and then hung or crashed has not actually answered, and
       // treating its stdout as a result would hand the room a folder the user
@@ -6842,6 +7402,7 @@ function deleteRoom(room) {
   if (roomWorkInFlight(room)) {
     throw Object.assign(new Error("that room's agents are still working — stop them first"), { status: 409 });
   }
+  assertNoUnreaped(room); // P6 r2
   // Recoverable by design: a trashed room is just a folder you can drag back.
   // `.trash` starts with a dot, so validRoomName already hides it from the list.
   const trash = path.join(ROOT, ".trash");
@@ -6866,6 +7427,7 @@ function renameRoom(room, newName) {
   if (roomWorkInFlight(room)) {
     throw Object.assign(new Error("that room's agents are still working — stop them first"), { status: 409 });
   }
+  assertNoUnreaped(room); // P6 r2
 
   const oldName = room.name;
   const newDir = path.join(ROOT, newName);
@@ -7067,10 +7629,12 @@ const server = http.createServer(async (req, res) => {
       // Browser caching is still disabled, while UI_HTML remains pinned to the
       // backend build loaded by this process. Upgrades therefore need a restart
       // instead of silently mixing a new UI with an old runtime.
+      // UI audit: no 'unsafe-inline' for scripts. The page has no inline script
+      // or inline handler, so an escaping slip cannot become a running script.
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store, must-revalidate",
-        "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         "X-Frame-Options": "DENY",
         "Referrer-Policy": "no-referrer",
         "X-Content-Type-Options": "nosniff",
@@ -7435,6 +7999,11 @@ const server = http.createServer(async (req, res) => {
       const next = pruneSeats(deepMerge(defaultConfig(seatIds(room)), deepMerge(room.cfg, configPatch)));
       next.timeoutMs = Math.max(10000, Number(next.timeoutMs) || 300000);
       next.mode = next.mode === "work" ? "work" : "talk";
+      // P1: billing is "subscription" unless the room explicitly says "api".
+      if (next.billing !== undefined && !BILLING_MODES.includes(next.billing)) {
+        return json(res, 400, { error: `billing must be one of: ${BILLING_MODES.join(", ")}` });
+      }
+      next.billing = next.billing === "api" ? "api" : "subscription";
       next.hopBudget = normalizeHopBudget(next.hopBudget, -1);
       delete next.maxHops;
       next.pairRounds = Math.min(99, Math.max(0, Number(next.pairRounds) || 0));
@@ -7450,6 +8019,18 @@ const server = http.createServer(async (req, res) => {
           const value = agentCfg[field] ?? rule.fallback;
           if (!rule.values().has(value)) return json(res, 400, { error: rule.error(value) });
           agentCfg[field] = value;
+        }
+        // P2: refuse a Talk room whose Claude seat would widen Plan. This also
+        // covers switching a Work room with such a seat back to Talk.
+        if (next.mode !== "work") {
+          const conflict = pid === "claude" ? claudeTalkConflict(agentCfg)
+            : pid === "codex" ? codexTalkConflict(agentCfg) : null; // P2 / P3
+          if (conflict) return json(res, 400, { error: `${id}: ${conflict}` });
+        }
+        // P1: with subscription billing, only an allowlist of Extra CLI args.
+        if (next.billing === "subscription" && (pid === "claude" || pid === "codex")) {
+          const argsConflict = billingArgsConflict(pid, agentCfg.extraArgs);
+          if (argsConflict) return json(res, 400, { error: `${id}: ${argsConflict}` });
         }
       }
       const nextScopes = Object.fromEntries(scopeSeats
@@ -7484,6 +8065,13 @@ const server = http.createServer(async (req, res) => {
       for (const id of modeResetSeats) resetRequiredSeats.add(id);
       for (const id of sandboxChangedSeats) resetRequiredSeats.add(id);
       for (const id of scopeChangedSeats) resetRequiredSeats.add(id);
+      // P1: a billing change restarts Claude and Codex sessions, so nothing
+      // made under one billing mode carries over into the other.
+      if (billingModeOf(room.cfg) !== next.billing) {
+        for (const id of seatIds(room)) {
+          if (["claude", "codex"].includes(providerIdOf(room, id))) resetRequiredSeats.add(id);
+        }
+      }
 
       // Applying immediately is safe for permissions and sandboxes. The running
       // process keeps the flags it launched with (nothing can change those once
@@ -7503,6 +8091,8 @@ const server = http.createServer(async (req, res) => {
       // covers the gaps between a chain's turns, where no seat is busy and a
       // hop is about to start.
       const projectBlockers = [...resetRequiredSeats].filter((id) => seatOccupied(room, id));
+      // P6 r2: an unconfirmed CLI may still be working in the current folder.
+      for (const id of (room.unreaped || new Map()).keys()) if (!projectBlockers.includes(id)) projectBlockers.push(id);
       if (projectChanged && (projectBlockers.length || room.exchanges > 0)) {
         const who = projectBlockers.length ? projectBlockers.join(" and ") : "the exchange in flight";
         const verb = projectBlockers.length > 1 ? "are" : "is";
@@ -7516,6 +8106,26 @@ const server = http.createServer(async (req, res) => {
         return json(res, 409, {
           error: "The pair cycle is still working. Wait for it to finish or stop it before changing settings that restart an agent session.",
         });
+      }
+      // P2: a Claude process launched in Work keeps its Work permissions until
+      // it exits; nothing can narrow them afterwards. Showing the room as Talk
+      // (read-only) over a process that can still write would be false, so
+      // Work→Talk waits until every Claude seat has finished.
+      if (prevMode === "work" && next.mode !== "work") {
+        // P3: a Codex process launched in Work runs with a writable sandbox, so
+        // it blocks the switch the same way.
+        const writers = seatIds(room).filter((id) =>
+          ["claude", "codex"].includes(providerIdOf(room, id)) && room.busy.has(id));
+        // P6 r2: a CLI launched in Work whose exit was never confirmed may
+        // still be running with Work rights after its turn was released.
+        for (const [id, u] of room.unreaped || []) if (u.mode === "work" && !writers.includes(id)) writers.push(id);
+        if (writers.length) {
+          const verb = writers.length > 1 ? "are" : "is";
+          return json(res, 409, {
+            error: `${writers.join(" and ")} ${verb} still running with Work permissions. ` +
+              "Wait for it to finish or stop it before switching the room to Talk.",
+          });
+        }
       }
 
       const hadSession = Object.fromEntries(seatIds(room).map((id) =>
@@ -7589,7 +8199,7 @@ const server = http.createServer(async (req, res) => {
           kind: "system", author: "system",
           text: room.cfg.mode === "work"
             ? `🔨 Switched to work mode — agents may now write files in the workspace and run commands${fresh}.`
-            : `💬 Switched to talk mode — conservative room defaults apply; explicit seat permission overrides, if configured, remain active${fresh}.`,
+            : `💬 Switched to talk mode — read-only: Claude runs under Plan and Codex in a read-only sandbox${fresh}.`,
         });
       } else {
         for (const id of sandboxChangedSeats) {

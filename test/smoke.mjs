@@ -203,9 +203,30 @@ const argValue = (argv, flag) => {
 
 // ---------------------------------------------------------------- boot
 
-const server = spawn(process.execPath, [SERVER, "--no-open", "--port", "0", "--root", ROOT], {
+// Hardening P3: the suite starts Parley with its test-only hooks preloaded.
+const TEST_HOOKS = pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "test-hooks.mjs")).href;
+const TEST_CODEX_CONFIG = path.join(ROOT, "codex-home-test", "config.toml");
+const AUTH_LOG = path.join(ROOT, "auth-checks.jsonl");
+const TEST_CLAUDE_CONFIG_DIR = path.join(ROOT, "claude-home-test");
+// Hardening P1: every turn first checks its sign-in. Tests that change
+// settings "while a seat is answering" wait for that check to finish first.
+const signInChecks = () => (fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0);
+const afterSignInCheck = async (before) => {
+  for (let i = 0; i < 200 && signInChecks() <= before; i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 800));
+};
+const server = spawn(process.execPath, ["--import", TEST_HOOKS, SERVER, "--no-open", "--port", "0", "--root", ROOT], {
   // low ceilings keep the runaway-guard and abandoned-cycle tests quick
-  env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500" },
+  // Hardening P3: test/test-hooks.mjs makes the fake CLI's version count as
+  // verified for Talk resume, so the suite exercises resumed Talk turns.
+  env: { ...process.env, FAKE_DELAY_MS: "250", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500",
+    PARLEY_TEST_CODEX_CONFIG: TEST_CODEX_CONFIG,
+    // Hardening P1: billing variables Parley must keep away from Claude/Codex
+    // children in subscription mode, and a log of every sign-in check.
+    ANTHROPIC_API_KEY: "sk-ant-parley-test", ANTHROPIC_AUTH_TOKEN: "parley-test-token",
+    OPENAI_API_KEY: "sk-parley-test", CODEX_API_KEY: "parley-test-codex", FAKE_AUTH_LOG: AUTH_LOG,
+    ANTHROPIC_PROFILE: "parley-test-profile", OPENAI_ORG_ID: "org-parley-test",
+    PARLEY_TEST_CLAUDE_CONFIG_DIR: TEST_CLAUDE_CONFIG_DIR },
   stdio: ["ignore", "pipe", "pipe"],
 });
 let serverLog = "";
@@ -2150,7 +2171,9 @@ async function main() {
 
   await api("POST", "/api/rooms", { name: "image-argv" });
   await useFakes("image-argv");
-  await cfg("image-argv", { maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  // Hardening P3: Talk never resumes a turn with attachments, so the resume
+  // argv shape is checked in Work.
+  await cfg("image-argv", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
   const imageArgMessage = () => api("POST", "/api/message", {
     room: "image-argv", text: "@codex ARGJSON", target: "auto",
     images: [{ name: "argv.png", mime: "image/png", data: pngBase64 }],
@@ -2305,7 +2328,9 @@ async function main() {
 
   await api("POST", "/api/rooms", { name: "file-argv" });
   await useFakes("file-argv");
-  await cfg("file-argv", { maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  // Hardening P3: Talk never resumes a turn with attachments, so the resume
+  // argv shape is checked in Work.
+  await cfg("file-argv", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
   const fileArgMessage = () => api("POST", "/api/message", {
     room: "file-argv", text: "@codex ARGJSON", target: "auto",
     files: [{ name: "argv.diff", mime: "text/x-diff", data: diffBase64 }],
@@ -2315,8 +2340,11 @@ async function main() {
   const freshFileArgs = argvFrom(lastAgent(fileArgRoom, "codex"));
   const freshFileExec = freshFileArgs.indexOf("exec");
   const freshInputDir = argValue(freshFileArgs, "--add-dir");
+  // Hardening P3: Talk adds only `-c <setting>` pairs between --add-dir and exec.
+  const onlyPinsBetween = (argv, execAt) => argv.slice(2, execAt).every((a, i) => i % 2 === 1 || a === "-c") &&
+    (execAt - 2) % 2 === 0;
   ok("Codex file argv: fresh exec grants only the disposable staging directory",
-    freshFileArgs[0] === "--add-dir" && freshFileExec === 2 &&
+    freshFileArgs[0] === "--add-dir" && freshFileExec >= 2 && onlyPinsBetween(freshFileArgs, freshFileExec) &&
       freshFileArgs[freshFileExec + 1] !== "resume" && freshInputDir && !fs.existsSync(freshInputDir),
     JSON.stringify(freshFileArgs));
   await fileArgMessage();
@@ -2325,7 +2353,7 @@ async function main() {
   const resumedFileExec = resumedFileArgs.indexOf("exec");
   const resumedInputDir = argValue(resumedFileArgs, "--add-dir");
   ok("Codex file argv: resume keeps --add-dir in the required global position",
-    resumedFileArgs[0] === "--add-dir" && resumedFileExec === 2 &&
+    resumedFileArgs[0] === "--add-dir" && resumedFileExec >= 2 && onlyPinsBetween(resumedFileArgs, resumedFileExec) &&
       resumedFileArgs[resumedFileExec + 1] === "resume" && resumedInputDir &&
       !fs.existsSync(resumedInputDir), JSON.stringify(resumedFileArgs));
   await api("POST", "/api/message", {
@@ -2914,8 +2942,14 @@ async function main() {
   const stopAnswersCli = path.join(ROOT, "causal-stop-pending-answers.mjs");
   fs.writeFileSync(stopAnswersCli, [
     "#!/usr/bin/env node",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(stopAnswersMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -3585,8 +3619,14 @@ async function main() {
     const cli = path.join(ROOT, `${stem}.mjs`);
     fs.writeFileSync(cli, [
       "#!/usr/bin/env node",
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+      "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
       "import fs from 'node:fs';",
       "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
       `const marker = ${JSON.stringify(marker)};`,
       `const reply = ${JSON.stringify(reply)};`,
       "let raw = '';",
@@ -3798,6 +3838,9 @@ async function main() {
   const slowCatchUpFailureCli = path.join(ROOT, "slow-catchup-failure.mjs");
   fs.writeFileSync(slowCatchUpFailureCli, [
     "#!/usr/bin/env node",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "process.stdin.resume();",
     "process.stdin.on('end', () => setTimeout(() => {",
     "  process.stderr.write('fake catch-up provider failure\\n');",
@@ -3921,8 +3964,14 @@ async function main() {
   const slowReopenCli = path.join(ROOT, "catchup-same-root-reopen.mjs");
   fs.writeFileSync(slowReopenCli, [
     "#!/usr/bin/env node",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(slowReopenMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -3989,8 +4038,14 @@ async function main() {
   const failedReopenCli = path.join(ROOT, "catchup-same-root-failed.mjs");
   fs.writeFileSync(failedReopenCli, [
     "#!/usr/bin/env node",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3
     "import fs from 'node:fs';",
     "import crypto from 'node:crypto';",
+      "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.0-fake'); process.exit(0); }", // P3 version probe
+      "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+      "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1 sign-in check
     `const marker = ${JSON.stringify(failedReopenMarker)};`,
     "let raw = '';",
     "process.stdin.setEncoding('utf8');",
@@ -4616,65 +4671,1172 @@ async function main() {
   ok("…and the guard releases once the exchange is done", renameFree.status === 200,
     JSON.stringify(renameFree.data));
 
-  // Once an exchange has the boundary it keeps it. Flipping the room back to
-  // Talk must not let a Retry of that same message come back full-access.
+  // Hardening P2: Talk is read-only for Claude. Upstream used this room to show
+  // that a Full-access seat in Talk keeps a latched Plan boundary across a
+  // Work→Talk flip. A Full-access seat can no longer exist in a Talk room, so
+  // the test now checks that such a configuration is refused, both directly
+  // and by flipping a Work room with a Full-access seat back to Talk.
   await api("POST", "/api/rooms", { name: "scopelatch" });
   await useFakes("scopelatch");
-  await cfg("scopelatch", {
+  const talkFull = await cfg("scopelatch", {
     mode: "talk", maxHops: 0,
     agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
   });
-  await say("scopelatch", "@claude SLEEP:2500 SAY:LATCHBUSY");
-  await waitRoom("scopelatch", (x) => x.room.busy.includes("claude"), "claude to start");
-  // claude's half is held, and fails once when it runs — so it is the seat
-  // Retry targets, and its retry succeeds and reports the flags it ran with.
-  await say("scopelatch", "@both FAILONCESEAT:claude ARGJSON");
-  await waitRoom("scopelatch", (x) => x.room.queued > 0, "the held half");
-  await cfg("scopelatch", { mode: "work" });              // exchange acquires the boundary
-  await waitRoom("scopelatch", (x) => x.entries.some((e) =>
+  ok("P2: a Talk room refuses a Full-access Claude seat", talkFull.status === 400 &&
+    /not allowed in a Talk room/.test(talkFull.data.error || ""), JSON.stringify(talkFull.data));
+  ok("P2: …and the refused save leaves the room untouched",
+    (await room("scopelatch")).room.cfg.agents.claude.permissionMode !== "bypassPermissions");
+  const workFull = await cfg("scopelatch", {
+    mode: "work", maxHops: 0,
+    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
+  });
+  ok("P2: the same seat is accepted in a Work room", workFull.status === 200, JSON.stringify(workFull.data));
+  const flipBack = await cfg("scopelatch", { mode: "talk" });
+  d = await room("scopelatch");
+  ok("P2: flipping that Work room back to Talk is refused until the seat is fixed",
+    flipBack.status === 400 && d.room.cfg.mode === "work", JSON.stringify(flipBack.data));
+  const flipFixed = await cfg("scopelatch", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  ok("P2: …and allowed once the seat is set back to room default", flipFixed.status === 200 &&
+    (await room("scopelatch")).room.cfg.mode === "talk", JSON.stringify(flipFixed.data));
+
+  // Hardening P2: upstream's latch check, rebuilt under the new rule. The
+  // exchange starts in Talk with a room-default seat, acquires the boundary
+  // when the room moves to Work and the seat gets Full access mid-exchange,
+  // and a Retry of the failed half must keep Plan rather than go full-access.
+  await api("POST", "/api/rooms", { name: "scopelatch2" });
+  await useFakes("scopelatch2");
+  await cfg("scopelatch2", { mode: "talk", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("scopelatch2", "@claude SLEEP:2500 SAY:LATCHBUSY");
+  await waitRoom("scopelatch2", (x) => x.room.busy.includes("claude"), "claude to start");
+  await say("scopelatch2", "@both FAILONCESEAT:claude ARGJSON");
+  await waitRoom("scopelatch2", (x) => x.room.queued > 0, "the held half");
+  await cfg("scopelatch2", { mode: "work", agents: { claude: { permissionMode: "bypassPermissions" } } });
+  await waitRoom("scopelatch2", (x) => x.entries.some((e) =>
     e.kind === "system" && e.meta && e.meta.agent === "claude" && e.meta.error), "claude's half to fail", 30000);
-  await idle("scopelatch", 40000);
-  await cfg("scopelatch", { mode: "talk" });              // …and must not lose it
-  ok("the failed half is retryable", (await room("scopelatch")).room.canRetry === true);
-  await api("POST", "/api/retry", { room: "scopelatch" });
-  d = await idle("scopelatch", 40000);
+  await idle("scopelatch2", 40000);
+  ok("the failed half is retryable", (await room("scopelatch2")).room.canRetry === true);
+  await api("POST", "/api/retry", { room: "scopelatch2" });
+  d = await idle("scopelatch2", 40000);
   const latchedArgv = argvFrom(lastAgent(d, "claude"));
-  ok("a boundary acquired mid-exchange is latched against a later Work→Talk flip",
+  ok("P2: a boundary acquired mid-exchange survives a Retry under Full access",
     hasArg(latchedArgv, "--permission-mode", "plan") &&
     !hasArg(latchedArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(latchedArgv));
+
+  // Hardening P2: a Claude process launched in Work keeps its Work
+  // permissions, so the room cannot switch to Talk while one runs — even when
+  // the same save fixes the seat.
+  await api("POST", "/api/rooms", { name: "liveflip" });
+  await useFakes("liveflip");
+  await cfg("liveflip", { mode: "work", maxHops: 0,
+    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } } });
+  await say("liveflip", "@claude SLEEP:4000 SAY:LIVEWORK");
+  await waitRoom("liveflip", (x) => x.room.busy.includes("claude"), "claude to start in Work");
+  const liveFlip = await cfg("liveflip", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  d = await room("liveflip");
+  ok("P2: Work→Talk is refused with 409 while a Work Claude process runs",
+    liveFlip.status === 409 && /still running with Work permissions/.test(liveFlip.data.error || ""),
+    JSON.stringify(liveFlip.data));
+  ok("P2: …and the refused switch leaves the room in Work with its seat unchanged",
+    d.room.cfg.mode === "work" && d.room.cfg.agents.claude.permissionMode === "bypassPermissions",
+    JSON.stringify(d.room.cfg.agents.claude));
+  await idle("liveflip", 40000);
+  const afterFlip = await cfg("liveflip", { mode: "talk", agents: { claude: { permissionMode: "auto" } } });
+  ok("P2: once that process has finished, the same switch is accepted",
+    afterFlip.status === 200 && (await room("liveflip")).room.cfg.mode === "talk", JSON.stringify(afterFlip.data));
+
+  // Hardening P2: in a Talk room every Claude turn runs under Plan — ordinary,
+  // resumed, listener and @both — and no seat setting can widen it.
+  await api("POST", "/api/rooms", { name: "talkplan" });
+  await useFakes("talkplan");
+  for (const [label, claude] of [
+    ["acceptEdits", { permissionMode: "acceptEdits" }],
+    ["an Extra CLI --permission-mode acceptEdits", { extraArgs: ["--permission-mode", "acceptEdits"] }],
+    ["an Extra CLI --permission-mode=plan", { extraArgs: ["--permission-mode=plan"] }],
+  ]) {
+    const refused = await cfg("talkplan", { mode: "talk", agents: { claude } });
+    ok(`P2: a Talk room refuses ${label}`, refused.status === 400 &&
+      /not allowed in a Talk room/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  const talkCfg = (await room("talkplan")).room.cfg;
+  ok("P2: refused saves leave the Talk room's Claude seat at its default",
+    talkCfg.mode === "talk" && (talkCfg.agents.claude.permissionMode || "auto") === "auto" &&
+    !(talkCfg.agents.claude.extraArgs || []).length, JSON.stringify(talkCfg.agents.claude));
+  ok("P2: an explicit plan seat is still allowed in Talk",
+    (await cfg("talkplan", { mode: "talk", agents: { claude: { permissionMode: "plan" } } })).status === 200);
+  await cfg("talkplan", { mode: "talk", hopBudget: 0, agents: { claude: { permissionMode: "auto", lurk: false }, codex: { lurk: false } } });
+  await say("talkplan", "@claude ARGJSON");
+  d = await idle("talkplan");
+  const talkFirstArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: an ordinary Talk turn runs Claude under Plan",
+    hasArg(talkFirstArgv, "--permission-mode", "plan") && !talkFirstArgv.includes("--resume"),
+    JSON.stringify(talkFirstArgv));
+  await say("talkplan", "@claude ARGJSON");
+  d = await idle("talkplan");
+  const talkResumeArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: a resumed Talk turn keeps the session and still runs under Plan",
+    hasArg(talkResumeArgv, "--permission-mode", "plan") && talkResumeArgv.includes("--resume"),
+    JSON.stringify(talkResumeArgv));
+  await say("talkplan", "@both ARGJSON");
+  d = await idle("talkplan");
+  const talkBothArgv = argvFrom(lastAgent(d, "claude"));
+  ok("P2: a Talk @both turn runs Claude under Plan",
+    hasArg(talkBothArgv, "--permission-mode", "plan"), JSON.stringify(talkBothArgv));
+  await cfg("talkplan", { agents: { claude: { lurk: true } } });
+  await say("talkplan", "@codex LURKARGS");
+  d = await idle("talkplan");
+  const talkLurk = [...d.entries].reverse().find((e) => e.author === "claude" && e.meta && e.meta.lurk);
+  const talkLurkArgv = talkLurk ? argvFrom(talkLurk) : [];
+  ok("P2: a Talk listener turn runs Claude under Plan",
+    !!talkLurk && hasArg(talkLurkArgv, "--permission-mode", "plan"), JSON.stringify(talkLurkArgv));
 
   // Rooms written by 1.0.1 recorded the boundary only on the user entry. Retry
   // has to read it from there, or a protected historical @both comes back with
   // full access.
-  const legacyRoom = path.join(ROOT, "legacyscope2");
-  fs.mkdirSync(path.join(legacyRoom, "workspace"), { recursive: true });
-  fs.writeFileSync(path.join(legacyRoom, "room.json"), JSON.stringify({
-    defaultAgent: "claude", mode: "talk", maxHops: 0, pairRounds: 0,
-    projectDir: null, roomNote: null, timeoutMs: 900000,
-    agents: {
-      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false, permissionMode: "bypassPermissions" },
-      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
-    },
-  }, null, 2));
-  fs.writeFileSync(path.join(legacyRoom, "events.jsonl"),
-    JSON.stringify({
-      n: 1, kind: "user", author: "user", target: "both", text: "@both ARGJSON",
-      ts: new Date().toISOString(), meta: { audience: { addressed: ["claude", "codex"], lurking: [] }, discussion: true },
-    }) + "\n");
-  // lastUser as an older build wrote it: no `discussion` field at all.
-  fs.writeFileSync(path.join(legacyRoom, "state.json"), JSON.stringify({
-    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
-    lastAddressed: "both", pair: null,
-    lastUser: { n: 1, text: "@both ARGJSON", target: "both", done: {}, pair: false },
-  }, null, 2));
+  // Hardening P2: a tripwire command records every launch, so a test can show
+  // that Parley started no Claude process at all (not just that none replied).
+  const TRIP_LOG = path.join(ROOT, "tripwire-claude.log");
+  const TRIP = path.join(ROOT, "tripwire-claude.mjs");
+  fs.writeFileSync(TRIP, `import fs from "node:fs";\n` +
+    `fs.appendFileSync(${JSON.stringify(TRIP_LOG)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n` +
+    `process.exit(1);\n`);
+  const tripLaunches = () => {
+    try { return fs.readFileSync(TRIP_LOG, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  };
+  const seedLegacyScopeRoom = (name, mode, claudeCommand) => {
+    const legacyRoom = path.join(ROOT, name);
+    fs.mkdirSync(path.join(legacyRoom, "workspace"), { recursive: true });
+    fs.writeFileSync(path.join(legacyRoom, "room.json"), JSON.stringify({
+      defaultAgent: "claude", mode, maxHops: 0, pairRounds: 0,
+      projectDir: null, roomNote: null, timeoutMs: 900000,
+      agents: {
+        claude: { command: claudeCommand, model: null, effort: null, extraArgs: [], lurk: false, permissionMode: "bypassPermissions" },
+        codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+      },
+    }, null, 2));
+    fs.writeFileSync(path.join(legacyRoom, "events.jsonl"),
+      JSON.stringify({
+        n: 1, kind: "user", author: "user", target: "both", text: "@both ARGJSON",
+        ts: new Date().toISOString(), meta: { audience: { addressed: ["claude", "codex"], lurking: [] }, discussion: true },
+      }) + "\n");
+    // lastUser as an older build wrote it: no `discussion` field at all.
+    fs.writeFileSync(path.join(legacyRoom, "state.json"), JSON.stringify({
+      agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
+      lastAddressed: "both", pair: null,
+      lastUser: { n: 1, text: "@both ARGJSON", target: "both", done: {}, pair: false },
+    }, null, 2));
+  };
+  // Upstream's boundary-recovery check, kept in a configuration the new rule
+  // allows: the same legacy entry in a Work room with a Full-access seat.
+  seedLegacyScopeRoom("legacyscope3", "work", FAKE);
+  ok("a legacy protected turn in Work is still offered for retry", (await room("legacyscope3")).room.canRetry === true);
+  await api("POST", "/api/retry", { room: "legacyscope3" });
+  d = await idle("legacyscope3", 40000);
+  const legacyWorkArgv = argvFrom(lastAgent(d, "claude"));
+  ok("retrying it recovers the boundary from the entry rather than going full-access",
+    hasArg(legacyWorkArgv, "--permission-mode", "plan") &&
+    !hasArg(legacyWorkArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(legacyWorkArgv));
+  // The conflicting Talk version, with the tripwire as its Claude command.
+  seedLegacyScopeRoom("legacyscope2", "talk", TRIP);
+  const doctor = await api("GET", "/api/doctor?room=legacyscope2");
+  ok("P2: the health check reports the Talk conflict without starting Claude",
+    doctor.data.seats && doctor.data.seats.claude && doctor.data.seats.claude.ok === false &&
+    doctor.data.seats.claude.stage === "config" && tripLaunches() === 0,
+    JSON.stringify({ claude: doctor.data.seats && doctor.data.seats.claude, launches: tripLaunches() }));
+  // Hardening P2: this room.json is a Talk room with a Full-access Claude seat,
+  // which an older build could write. It now must not launch Claude at all
+  // until the seat is fixed; Codex's half is unaffected.
   const legacy = await room("legacyscope2");
   ok("a legacy protected turn is still offered for retry", legacy.room.canRetry === true);
   await api("POST", "/api/retry", { room: "legacyscope2" });
   d = await idle("legacyscope2", 40000);
-  const legacyArgv = argvFrom(lastAgent(d, "claude"));
-  ok("retrying it recovers the boundary from the entry rather than going full-access",
-    hasArg(legacyArgv, "--permission-mode", "plan") &&
-    !hasArg(legacyArgv, "--permission-mode", "bypassPermissions"), JSON.stringify(legacyArgv));
+  ok("P2: a legacy Talk room with a Full-access seat does not launch Claude",
+    tripLaunches() === 0 &&
+    !d.entries.some((e) => e.kind === "agent" && e.author === "claude") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+      /not allowed in a Talk room/.test(e.text || "")),
+    JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
+
+  // ---------------------------------------------------------------- Hardening P3
+  // Talk is read-only for Codex. A fresh Talk turn is a read-only exec with
+  // approvals pinned to never; a resumed Talk turn (only of a session made in
+  // Talk, only on a verified CLI version) pins the read-only sandbox and the
+  // approval policy as global options. Nothing that widens it can be saved.
+  const execArgs = (argv) => { const i = argv.indexOf("exec"); return i < 0 ? [] : argv.slice(i); };
+  const globalArgs = (argv) => { const i = argv.indexOf("exec"); return i < 0 ? [] : argv.slice(0, i); };
+  const p3Pinned = (argv, value) => {
+    const g = globalArgs(argv);
+    return g.some((a, i) => a === "-c" && g[i + 1] === value);
+  };
+  const freshReadOnly = (argv) => {
+    const ex = execArgs(argv);
+    return ex.length > 0 && ex[1] !== "resume" && hasArg(argv, "--sandbox", "read-only") &&
+      !argv.includes("resume") && p3Pinned(argv, 'approval_policy="never"');
+  };
+  const resumedReadOnly = (argv) => {
+    const ex = execArgs(argv);
+    return ex[1] === "resume" && !!ex[2] && ex[2] !== "--last" && !ex[2].startsWith("-") &&
+      p3Pinned(argv, 'sandbox_mode="read-only"') && p3Pinned(argv, 'approval_policy="never"');
+  };
+  const talkSafe = (argv) => freshReadOnly(argv) || resumedReadOnly(argv);
+  await api("POST", "/api/rooms", { name: "codextalk" });
+  await useFakes("codextalk");
+  for (const [label, codex] of [
+    ["sandbox workspace-write", { sandbox: "workspace-write" }],
+    ["sandbox danger-full-access", { sandbox: "danger-full-access" }],
+    ["Extra CLI --sandbox", { extraArgs: ["--sandbox", "workspace-write"] }],
+    ["Extra CLI -c", { extraArgs: ["-c", "sandbox_mode=\"workspace-write\""] }],
+    ["Extra CLI --config=", { extraArgs: ["--config=sandbox_mode=\"workspace-write\""] }],
+    ["Extra CLI --profile", { extraArgs: ["--profile", "writer"] }],
+    ["Extra CLI --add-dir", { extraArgs: ["--add-dir", ROOT] }],
+    ["Extra CLI --full-auto", { extraArgs: ["--full-auto"] }],
+    ["Extra CLI -a", { extraArgs: ["-a", "never"] }],
+    ["any Extra CLI arg (allowlist: none)", { extraArgs: ["--oss"] }],
+  ]) {
+    const refused = await cfg("codextalk", { mode: "talk", agents: { codex } });
+    ok(`P3: a Talk room refuses Codex ${label}`, refused.status === 400 &&
+      /not allowed in a Talk room/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  const codexTalkCfg = (await room("codextalk")).room.cfg.agents.codex;
+  ok("P3: refused saves leave the Talk room's Codex seat read-only",
+    (codexTalkCfg.sandbox || "read-only") === "read-only" && !(codexTalkCfg.extraArgs || []).length,
+    JSON.stringify(codexTalkCfg));
+  await cfg("codextalk", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const codexFirst = argvFrom(lastAgent(d, "codex"));
+  ok("P3: an ordinary Talk turn runs a fresh read-only Codex exec", freshReadOnly(codexFirst), JSON.stringify(codexFirst));
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const codexSecond = argvFrom(lastAgent(d, "codex"));
+  ok("P3: the next Talk turn resumes the Talk session by id, pinned read-only with approvals never",
+    resumedReadOnly(codexSecond), JSON.stringify(codexSecond));
+  ok("P3: back-to-back Talk turns raise no new-conversation notice",
+    !d.entries.some((e) => e.meta && e.meta.notice === "codex-talk-fresh"));
+  await say("codextalk", "@both ARGJSON");
+  d = await idle("codextalk");
+  ok("P3: a Talk @both turn runs Codex read-only", talkSafe(argvFrom(lastAgent(d, "codex"))),
+    JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+  await cfg("codextalk", { agents: { codex: { lurk: true } } });
+  await say("codextalk", "@claude LURKARGS");
+  d = await idle("codextalk");
+  const codexLurk = [...d.entries].reverse().find((e) => e.author === "codex" && e.meta && e.meta.lurk);
+  ok("P3: a Talk listener turn runs Codex read-only",
+    !!codexLurk && talkSafe(argvFrom(codexLurk)), JSON.stringify(codexLurk && argvFrom(codexLurk)));
+
+  // A Talk turn that reports no thread id is not resumed (no `--last`).
+  await cfg("codextalk", { agents: { codex: { lurk: false } } });
+  await say("codextalk", "@codex NOTHREAD ARGJSON");
+  d = await idle("codextalk");
+  await say("codextalk", "@codex ARGJSON");
+  d = await idle("codextalk");
+  const afterNoThread = argvFrom(lastAgent(d, "codex"));
+  ok("P3: after a Talk turn without a thread id the next Talk turn is fresh, not --last",
+    freshReadOnly(afterNoThread) && !afterNoThread.includes("--last"), JSON.stringify(afterNoThread));
+
+  // The resume gate end to end. test/test-hooks.mjs verifies only the fake
+  // CLI's own version (codex-cli 0.0.0-fake on this OS); a CLI reporting any
+  // other version, or none, must start fresh on every Talk turn, never pass
+  // `resume`, and say why once.
+  const noResume = (entries) => entries.filter((e) => e.kind === "agent" && e.author === "codex")
+    .every((e) => !argvFrom(e).includes("resume"));
+  const gateNotices = (entries, reason) => entries.filter((e) => e.meta && e.meta.notice === "codex-talk-unverified" &&
+    (!reason || e.meta.reason === reason)).length;
+  for (const [label, body, reason] of [
+    ["an unverified Codex version", `process.env.FAKE_CODEX_VERSION = "codex-cli 9.9.9";\n`, "version:9.9.9"],
+    ["a failed version probe", `if (process.argv[2] === "--version") process.exit(1);\n`, "version:unknown"],
+  ]) {
+    const name = `codexgate${reason.replace(/[^a-z0-9]/gi, "")}`;
+    const cli = path.join(ROOT, `${name}.mjs`);
+    fs.writeFileSync(cli, body + `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false, command: cli } } });
+    await say(name, "@codex ARGJSON");
+    d = await idle(name);
+    const first = argvFrom(lastAgent(d, "codex"));
+    await say(name, "@codex ARGJSON");
+    d = await idle(name);
+    const second = argvFrom(lastAgent(d, "codex"));
+    ok(`P3: with ${label}, both Talk turns start fresh read-only`,
+      freshReadOnly(first) && freshReadOnly(second), JSON.stringify({ first, second }));
+    ok(`P3: with ${label}, resume is never passed`, noResume(d.entries));
+    ok(`P3: with ${label}, the room is told once why`, gateNotices(d.entries, reason) === 1,
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+
+  // A Codex config with sandbox/approval/profile/Windows settings is not the
+  // verified setup: Talk starts fresh while it is there and resumes again
+  // after it is gone.
+  await api("POST", "/api/rooms", { name: "codexgateconfig" });
+  await useFakes("codexgateconfig");
+  await cfg("codexgateconfig", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  fs.mkdirSync(path.dirname(TEST_CODEX_CONFIG), { recursive: true });
+  fs.writeFileSync(TEST_CODEX_CONFIG, '[windows]\nsandbox = "PARLEY-SECRET-MARK-42"\n');
+  await say("codexgateconfig", "@codex ARGJSON");
+  await idle("codexgateconfig");
+  await say("codexgateconfig", "@codex ARGJSON");
+  d = await idle("codexgateconfig");
+  ok("P3: with a Windows sandbox setting in config.toml, Talk does not resume",
+    noResume(d.entries) && freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+  ok("P3: …and the room is told once why", gateNotices(d.entries, "config") === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  const roomLog = fs.readFileSync(path.join(ROOT, "codexgateconfig", "events.jsonl"), "utf8") +
+    fs.readFileSync(path.join(ROOT, "codexgateconfig", "state.json"), "utf8");
+  ok("P3: the config's settings and values never reach the room (screen or saved history)",
+    !d.entries.some((e) => /PARLEY-SECRET-MARK-42|\[windows\]|sandbox = /.test(e.text || "")) &&
+    !/PARLEY-SECRET-MARK-42/.test(roomLog),
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  fs.rmSync(TEST_CODEX_CONFIG, { force: true });
+  await say("codexgateconfig", "@codex ARGJSON");
+  await idle("codexgateconfig");
+  await say("codexgateconfig", "@codex ARGJSON");
+  d = await idle("codexgateconfig");
+  ok("P3: once that setting is gone, Talk resumes read-only again",
+    resumedReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+
+  // A turn with attachments adds --add-dir, which the real-CLI check did not
+  // cover: it starts fresh, and its session is not kept either.
+  await api("POST", "/api/rooms", { name: "codexgateattach" });
+  await useFakes("codexgateattach");
+  await cfg("codexgateattach", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexgateattach", "@codex ARGJSON");
+  await idle("codexgateattach");
+  await api("POST", "/api/message", { room: "codexgateattach", text: "@codex ARGJSON", target: "auto",
+    files: [{ name: "note.txt", mime: "text/plain", data: Buffer.from("attached").toString("base64") }] });
+  d = await idle("codexgateattach", 30000);
+  const attachArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P3: a Talk turn with attachments starts fresh read-only (with --add-dir), not resumed",
+    freshReadOnly(attachArgv) && attachArgv.includes("--add-dir"), JSON.stringify(attachArgv));
+  await say("codexgateattach", "@codex ARGJSON");
+  d = await idle("codexgateattach");
+  ok("P3: …and the next Talk turn does not resume the attachment turn's session",
+    freshReadOnly(argvFrom(lastAgent(d, "codex"))), JSON.stringify(argvFrom(lastAgent(d, "codex"))));
+  ok("P3: …and the room is told why", gateNotices(d.entries, "attachment") >= 1);
+
+
+  // A session made in Work is not resumed after the room moves to Talk, and
+  // the room says the conversation is new.
+  await api("POST", "/api/rooms", { name: "codexworktalk" });
+  await useFakes("codexworktalk");
+  await cfg("codexworktalk", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  ok("P3: a Work turn still uses a writable sandbox", hasArg(argvFrom(lastAgent(d, "codex")), "--sandbox", "workspace-write"));
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  ok("P3: Work still resumes Codex", execArgs(argvFrom(lastAgent(d, "codex")))[1] === "resume");
+  ok("P3: switching to Talk is accepted once Codex has finished",
+    (await cfg("codexworktalk", { mode: "talk" })).status === 200);
+  ok("P3: …and the switch itself drops the Work session (a mode change restarts Codex)",
+    (await room("codexworktalk")).room.agents.codex.linked === false);
+  ok("P3: …and the existing mode-switch notice says Codex starts a fresh session",
+    (await idle("codexworktalk")).entries.some((e) => e.kind === "system" &&
+      /fresh session so the permission change applies/.test(e.text || "") && /codex/.test(e.text || "")));
+  await say("codexworktalk", "@codex ARGJSON");
+  d = await idle("codexworktalk");
+  const afterSwitch = argvFrom(lastAgent(d, "codex"));
+  ok("P3: the Work session is not resumed in Talk", freshReadOnly(afterSwitch), JSON.stringify(afterSwitch));
+
+  // Hardening P4 in Work: a turn without a thread id is not followed by
+  // `resume --last`; the next turn starts fresh, and a concrete id still resumes.
+  await api("POST", "/api/rooms", { name: "codexworknoid" });
+  await useFakes("codexworknoid");
+  await cfg("codexworknoid", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexworknoid", "@codex NOTHREAD ARGJSON");
+  await idle("codexworknoid");
+  await say("codexworknoid", "@codex ARGJSON");
+  d = await idle("codexworknoid");
+  const workAfterNoId = argvFrom(lastAgent(d, "codex"));
+  ok("P4: in Work, the turn after one without a thread id starts fresh, never --last",
+    execArgs(workAfterNoId)[1] !== "resume" && !workAfterNoId.includes("--last"), JSON.stringify(workAfterNoId));
+  await say("codexworknoid", "@codex ARGJSON");
+  d = await idle("codexworknoid");
+  const workResumed = execArgs(argvFrom(lastAgent(d, "codex")));
+  ok("P4: …and a concrete thread id is still resumed in Work",
+    workResumed[1] === "resume" && /^fake-thread-/.test(workResumed[2] || ""), JSON.stringify(workResumed));
+
+  // ---------------------------------------------------------------- Hardening P1
+  // Claude and Codex stay on the subscription. The server runs with API keys
+  // in its environment; a subscription-mode child must see none of them, the
+  // sign-in check must run with the turn's own environment and folder, and
+  // anything but the exact subscription answer must stop the seat before any
+  // model call.
+  const authChecks = () => fs.existsSync(AUTH_LOG)
+    ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  await api("POST", "/api/rooms", { name: "billingsub" });
+  await useFakes("billingsub");
+  await cfg("billingsub", { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  ok("P1: rooms default to subscription billing", (await room("billingsub")).room.cfg.billing === "subscription");
+  await say("billingsub", "@claude ENVKEYS");
+  d = await idle("billingsub");
+  ok("P1: a Claude turn sees no API key or billing variable", lastAgent(d, "claude").text === "ENVKEYS []",
+    lastAgent(d, "claude").text);
+  await say("billingsub", "@codex ENVKEYS");
+  d = await idle("billingsub");
+  ok("P1: a Codex turn sees no API key or billing variable", lastAgent(d, "codex").text === "ENVKEYS []",
+    lastAgent(d, "codex").text);
+  // realpath: macOS /var → /private/var; other rooms' folders may be gone.
+  const realOrSelf = (p) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
+  const subChecks = authChecks();
+  const subWorkspace = (await room("billingsub")).room.workspace;
+  ok("P1: each seat's sign-in is checked with the turn's environment and folder",
+    ["claude", "codex"].every((c) => subChecks.some((x) => x.check === c && x.keys.length === 0 &&
+      realOrSelf(x.cwd) === realOrSelf(subWorkspace))), JSON.stringify(subChecks.slice(-4)));
+  ok("P1: billing accepts only subscription or api",
+    (await cfg("billingsub", { billing: "free" })).status === 400);
+
+  // Not a subscription login: the seat is refused before any model call.
+  const writeAuthWrapper = (stem, envLines) => {
+    const file = path.join(ROOT, `${stem}.mjs`);
+    const runs = path.join(ROOT, `${stem}.runs`);
+    fs.writeFileSync(file, envLines + `if (!((process.argv.includes("status") && (process.argv.includes("auth") || process.argv.includes("login"))) || process.argv[2] === "--version")) ` +
+      `(await import("node:fs")).default.appendFileSync(${JSON.stringify(runs)}, "run\\n");\n` +
+      `await import(${JSON.stringify(pathToFileURL(FAKE).href)});\n`);
+    return { file, runs: () => (fs.existsSync(runs) ? fs.readFileSync(runs, "utf8").split("\n").filter(Boolean).length : 0) };
+  };
+  for (const [label, seatName, env, needle] of [
+    ["Claude signed in with an API key", "claude", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`, /not with a claude\.ai subscription/],
+    ["Claude sign-in check failing", "claude", `process.env.FAKE_AUTH_FAIL = "1";\n`, /sign-in|auth status/],
+    ["Codex signed in with an API key", "codex", `process.env.FAKE_CODEX_LOGIN = "Logged in using an API key";\n`, /not signed in with a ChatGPT subscription/],
+    ["Codex sign-in check failing", "codex", `process.env.FAKE_AUTH_FAIL = "1";\n`, /login status|ChatGPT subscription/],
+  ]) {
+    const stem = `billing-${seatName}-${label.split(" ").pop()}`.replace(/[^a-z0-9-]/gi, "");
+    const w = writeAuthWrapper(stem, env);
+    const name = `bill${stem.replace(/-/g, "")}`;
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false }, [seatName]: { lurk: false, command: w.file } } });
+    await say(name, `@${seatName} SAY:SHOULDNOTRUN`);
+    d = await idle(name);
+    ok(`P1: ${label} — the turn is refused before any model call`,
+      w.runs() === 0 && !d.entries.some((e) => e.kind === "agent" && e.author === seatName) &&
+      d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && needle.test(e.text || "")),
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    const doc = await api("GET", `/api/doctor?room=${name}`);
+    ok(`P1: ${label} — the health check says so`,
+      doc.data.seats && doc.data.seats[seatName] && doc.data.seats[seatName].ok === false &&
+      doc.data.seats[seatName].stage === "billing", JSON.stringify(doc.data.seats && doc.data.seats[seatName]));
+  }
+
+  // P1 review: launch conditions the sign-in check cannot see.
+  // ① Extra CLI args: only an allowlist runs with subscription billing.
+  await api("POST", "/api/rooms", { name: "billingargs" });
+  await useFakes("billingargs");
+  await cfg("billingargs", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  for (const [label, seatName, extraArgs] of [
+    ["Claude --settings", "claude", ["--settings", "billing.json"]],
+    ["Claude --setting-sources", "claude", ["--setting-sources", "project"]],
+    ["Codex -c model_provider", "codex", ["-c", 'model_provider="custom"']],
+    ["Codex --profile", "codex", ["--profile", "apikey"]],
+    ["Codex --oss", "codex", ["--oss"]],
+  ]) {
+    const refused = await cfg("billingargs", { agents: { [seatName]: { extraArgs } } });
+    ok(`P1: subscription billing refuses ${label}`, refused.status === 400 &&
+      /not allowed with subscription billing/.test(refused.data.error || ""), JSON.stringify(refused.data));
+  }
+  ok("P1: …but allows a permission flag", (await cfg("billingargs", { agents: { claude: { extraArgs: ["--permission-mode", "acceptEdits"] } } })).status === 200);
+  await cfg("billingargs", { agents: { claude: { extraArgs: [] } } });
+  // A room.json written before P1 with such an arg never launches.
+  const legacyArgsWrap = writeAuthWrapper("billing-legacy-args", "");
+  const legacyArgsDir = path.join(ROOT, "billinglegacyargs");
+  fs.mkdirSync(path.join(legacyArgsDir, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(legacyArgsDir, "room.json"), JSON.stringify({
+    defaultAgent: "claude", mode: "work", maxHops: 0, pairRounds: 0, projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: legacyArgsWrap.file, model: null, effort: null, extraArgs: ["--settings", "billing.json"], lurk: false },
+      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(legacyArgsDir, "events.jsonl"), "");
+  fs.writeFileSync(path.join(legacyArgsDir, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } }, lastAddressed: "claude", pair: null,
+  }, null, 2));
+  await room("billinglegacyargs");
+  await say("billinglegacyargs", "@claude SAY:SHOULDNOTRUN");
+  d = await idle("billinglegacyargs");
+  ok("P1: a legacy room with an auth-affecting Extra CLI arg launches no model call",
+    legacyArgsWrap.runs() === 0 && d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+      /not allowed with subscription billing/.test(e.text || "")),
+    JSON.stringify({ runs: legacyArgsWrap.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  // Codex is pinned to the built-in provider with subscription billing.
+  await say("billingargs", "@codex ARGJSON");
+  d = await idle("billingargs");
+  const pinnedArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P1: subscription billing pins Codex to the built-in OpenAI provider",
+    pinnedArgv.some((a, i) => a === "-c" && pinnedArgv[i + 1] === 'model_provider="openai"'), JSON.stringify(pinnedArgv));
+
+  // ② A login that switches to an API key after a successful check is caught
+  // on the next turn (no cached success).
+  const switchFile = path.join(ROOT, "billing-switch.flag");
+  const switchWrap = writeAuthWrapper("billing-switch", `process.env.FAKE_AUTH_SWITCH_FILE = ${JSON.stringify(switchFile)};\n`);
+  await api("POST", "/api/rooms", { name: "billingswitch" });
+  await useFakes("billingswitch");
+  await cfg("billingswitch", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: switchWrap.file }, codex: { lurk: false } } });
+  await say("billingswitch", "@claude SAY:FIRSTOK");
+  await idle("billingswitch");
+  fs.writeFileSync(switchFile, "switched\n");
+  await say("billingswitch", "@claude SAY:SECONDSHOULDNOTRUN");
+  d = await idle("billingswitch");
+  ok("P1: after a login switches to an API key, the next turn is refused (no cached success)",
+    switchWrap.runs() === 1 && !d.entries.some((e) => e.author === "claude" && e.text === "SECONDSHOULDNOTRUN") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not with a claude\.ai subscription/.test(e.text || "")),
+    JSON.stringify({ runs: switchWrap.runs() }));
+
+  // ③ Billing changes while the check is still running: nothing launches.
+  const slowWrap = writeAuthWrapper("billing-slow", `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+  await api("POST", "/api/rooms", { name: "billingrace" });
+  await useFakes("billingrace");
+  await cfg("billingrace", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: slowWrap.file }, codex: { lurk: false } } });
+  await say("billingrace", "@claude SAY:RACESHOULDNOTRUN");
+  await waitRoom("billingrace", (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+  await new Promise((r) => setTimeout(r, 400));
+  const raceCfg = await cfg("billingrace", { billing: "api" });
+  d = await idle("billingrace", 30000);
+  ok("P1: a billing change during the sign-in check launches nothing",
+    raceCfg.status === 200 && slowWrap.runs() === 0 &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /changed\s+while its sign-in was being checked/.test(e.text || "")),
+    JSON.stringify({ cfg: raceCfg.status, runs: slowWrap.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+
+  // ④ Stop while the check is running: nothing launches.
+  const stopWrap = writeAuthWrapper("billing-stop", `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+  await api("POST", "/api/rooms", { name: "billingstop" });
+  await useFakes("billingstop");
+  await cfg("billingstop", { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, command: stopWrap.file }, codex: { lurk: false } } });
+  await say("billingstop", "@claude SAY:STOPSHOULDNOTRUN");
+  await waitRoom("billingstop", (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+  await new Promise((r) => setTimeout(r, 400));
+  await api("POST", "/api/stop", { room: "billingstop", agent: "claude" });
+  d = await idle("billingstop", 30000);
+  await new Promise((r) => setTimeout(r, 2600)); // let the held check finish
+  ok("P1: Stop during the sign-in check launches no model call",
+    stopWrap.runs() === 0 && !d.entries.some((e) => e.author === "claude" && e.text === "STOPSHOULDNOTRUN"),
+    JSON.stringify({ runs: stopWrap.runs() }));
+
+  // ⑤ (review r2) Narrowing a seat's permission while its check runs: the
+  // turn must not start with the old permission. Both providers.
+  for (const [seatName, before, after] of [
+    ["claude", { permissionMode: "acceptEdits" }, { permissionMode: "plan" }],
+    ["codex", { sandbox: "danger-full-access" }, { sandbox: "read-only" }],
+  ]) {
+    const w = writeAuthWrapper(`billing-narrow-${seatName}`, `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+    const name = `billingnarrow${seatName}`;
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file, ...before } } });
+    await say(name, `@${seatName} SAY:NARROWSHOULDNOTRUN`);
+    await waitRoom(name, (x) => x.room.busy.includes(seatName), `${seatName}'s sign-in check to start`);
+    await new Promise((r) => setTimeout(r, 400));
+    const narrowed = await cfg(name, { agents: { [seatName]: after } });
+    d = await idle(name, 30000);
+    ok(`P1: narrowing ${seatName}'s permission during its sign-in check launches nothing`,
+      narrowed.status === 200 && w.runs() === 0 &&
+      d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /changed\s+while its sign-in was being checked/.test(e.text || "")),
+      JSON.stringify({ cfg: narrowed.status, runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
+  // ⑥ (review r2) Settings layers that can bring back a key or switch the
+  // provider stop the seat; so does a layer that cannot be read.
+  const layerRoom = async (name, seatName) => {
+    const w = writeAuthWrapper(`billing-layer-${name}`, "");
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file } } });
+    return { w, ws: (await room(name)).room.workspace };
+  };
+  const expectRefused = async (label, name, seatName, w) => {
+    await say(name, `@${seatName} SAY:LAYERSHOULDNOTRUN`);
+    d = await idle(name);
+    ok(`P1: ${label} — refused before any model call`,
+      w.runs() === 0 && d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error &&
+        /cannot confirm subscription billing/.test(e.text || "")),
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    const doc = await api("GET", `/api/doctor?room=${name}`);
+    ok(`P1: ${label} — the health check says so`, doc.data.seats[seatName].stage === "billing",
+      JSON.stringify(doc.data.seats[seatName]));
+  };
+  let layerCase = 0;
+  for (const [label, seatName, rel, text] of [
+    ["a project .claude/settings.json with apiKeyHelper", "claude", [".claude", "settings.json"], '{ "apiKeyHelper": "/bin/echo PARLEY-HELPER-MARK" }'],
+    ["a project .claude/settings.local.json that sets an API key", "claude", [".claude", "settings.local.json"], '{ "env": { "ANTHROPIC_API_KEY": "PARLEY-KEY-MARK" } }'],
+    ["a project .claude/settings.json that is not valid JSON", "claude", [".claude", "settings.json"], "{ not json"],
+    ["a project .codex/config.toml with a model provider", "codex", [".codex", "config.toml"], 'model_provider = "parley-mark-provider"\n'],
+    // review r3: keys are parsed, so a provider set in a table or inline
+    // table is found, a file Parley cannot parse is refused, and a JSON
+    // settings file that is not an object is refused.
+    ["a project .codex/config.toml setting the provider inside a table", "codex", [".codex", "config.toml"], '[profiles.parleymark]\nmodel = "x"\n'],
+    ["a project .codex/config.toml with an inline-table provider", "codex", [".codex", "config.toml"], 'tools = { model_provider = "parley-mark" }\n'],
+    ["a project .codex/config.toml that cannot be parsed", "codex", [".codex", "config.toml"], 'model = "parley-mark\n'],
+    // review r4: an escaped key name is the same key to Codex; invalid TOML
+    // (a key set twice) is refused, not read past.
+    ["a project .codex/config.toml naming the provider key with a Unicode escape", "codex", [".codex", "config.toml"], '"model\\u005fprovider" = "parley-mark"\n'],
+    ["a project .codex/config.toml that sets a key twice", "codex", [".codex", "config.toml"], 'model = "a"\nmodel = "parley-mark"\n'],
+    // review r5: dates/times are outside the supported subset -> refused.
+    ["a project .codex/config.toml with a date value", "codex", [".codex", "config.toml"], 'note = 2026-02-30\n'],
+    ["a project .claude/settings.json that is a JSON array", "claude", [".claude", "settings.json"], '["PARLEY-MARK"]'],
+  ]) {
+    const name = `billinglayer${seatName}${++layerCase}`;
+    const { w, ws } = await layerRoom(name, seatName);
+    fs.mkdirSync(path.join(ws, rel[0]), { recursive: true });
+    fs.writeFileSync(path.join(ws, ...rel), text);
+    await expectRefused(label, name, seatName, w);
+    const roomLog = fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8");
+    ok(`P1: ${label} — no setting value reaches the transcript`, !/MARK/.test(roomLog));
+  }
+  {
+    const name = "billinglayerunreadable";
+    const { w, ws } = await layerRoom(name, "claude");
+    fs.mkdirSync(path.join(ws, ".claude", "settings.json"), { recursive: true }); // a folder: cannot be read as a file
+    await expectRefused("an unreadable Claude settings layer", name, "claude", w);
+  }
+  {
+    const name = "billinglayeruserclaude";
+    const { w } = await layerRoom(name, "claude");
+    fs.mkdirSync(TEST_CLAUDE_CONFIG_DIR, { recursive: true });
+    fs.writeFileSync(path.join(TEST_CLAUDE_CONFIG_DIR, "settings.json"), '{ "forceLoginMethod": "console" }');
+    await expectRefused("a user Claude settings.json forcing a console (API) login", name, "claude", w);
+    fs.rmSync(path.join(TEST_CLAUDE_CONFIG_DIR, "settings.json"), { force: true });
+    await say(name, "@claude SAY:LAYEROKNOW");
+    d = await idle(name);
+    ok("P1: once that user setting is gone, the seat runs again", w.runs() === 1 && lastAgent(d, "claude").text === "LAYEROKNOW");
+  }
+  {
+    const name = "billinglayerusercodex";
+    const { w } = await layerRoom(name, "codex");
+    fs.mkdirSync(path.dirname(TEST_CODEX_CONFIG), { recursive: true });
+    fs.writeFileSync(TEST_CODEX_CONFIG, 'profile = "parley-mark"\n');
+    await expectRefused("a user Codex config selecting a profile", name, "codex", w);
+    fs.rmSync(TEST_CODEX_CONFIG, { force: true });
+  }
+  {
+    // review r3: a word in a VALUE is not a setting — no false refusal.
+    const name = "billinglayervalueword";
+    const { w, ws } = await layerRoom(name, "codex");
+    fs.mkdirSync(path.join(ws, ".codex"), { recursive: true });
+    fs.writeFileSync(path.join(ws, ".codex", "config.toml"), 'model = "gpt-5"\n[notes]\ntext = "my profile uses base_url and model_provider"\n');
+    await say(name, "@codex SAY:VALUEWORDOK");
+    d = await idle(name);
+    ok("P1: a Codex config that only mentions provider words inside a value still runs",
+      w.runs() === 1 && lastAgent(d, "codex").text === "VALUEWORDOK",
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+  // ⑦ (review r3) A settings file added, removed or edited while the sign-in
+  // check runs: the launch is re-checked right before spawning, nothing runs.
+  for (const [label, seatName, rel, before, after] of [
+    ["adding a Claude settings.json with apiKeyHelper", "claude", [".claude", "settings.json"], null, '{ "apiKeyHelper": "/bin/echo PARLEY-MARK" }'],
+    ["removing a Claude settings.local.json", "claude", [".claude", "settings.local.json"], '{ "permissions": {} }', null],
+    ["editing a Codex config.toml to set a provider", "codex", [".codex", "config.toml"], 'model = "gpt-5"\n', 'model_provider = "parley-mark"\n'],
+  ]) {
+    const w = writeAuthWrapper(`billing-layerrace-${seatName}-${label.length}`, `process.env.FAKE_AUTH_DELAY_MS = "2500";\n`);
+    const name = `billinglayerrace${seatName}${label.length}`;
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false },
+      [seatName]: { lurk: false, command: w.file } } });
+    const ws = (await room(name)).room.workspace;
+    const file = path.join(ws, ...rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (before !== null) fs.writeFileSync(file, before);
+    await say(name, `@${seatName} SAY:LAYERRACESHOULDNOTRUN`);
+    await waitRoom(name, (x) => x.room.busy.includes(seatName), `${seatName}'s sign-in check to start`);
+    await new Promise((r) => setTimeout(r, 400));
+    if (after === null) fs.rmSync(file, { force: true }); else fs.writeFileSync(file, after);
+    d = await idle(name, 30000);
+    ok(`P1: ${label} during the sign-in check launches no model call`,
+      w.runs() === 0 && !d.entries.some((e) => e.author === seatName && e.text === "LAYERRACESHOULDNOTRUN") &&
+      d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /a CLI settings file changed\s+while its sign-in was being checked/.test(e.text || "")),
+      JSON.stringify({ runs: w.runs(), system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    ok(`P1: ${label} — no setting value reaches the transcript`,
+      !/MARK/.test(fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8")));
+  }
+  {
+    const pinned = fs.existsSync(AUTH_LOG + ".argv") ? fs.readFileSync(AUTH_LOG + ".argv", "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+    ok("P1: Codex's sign-in check runs with the same provider pin as its turns",
+      pinned.some((a) => a.join(" ") === '-c model_provider="openai" login status'), JSON.stringify(pinned.slice(-3)));
+  }
+
+  // ---- Hardening P5: Stop and the timeout reach the seat they name --------
+  // A seat's id need not be its provider's name ("alpha" driven by Claude),
+  // and two seats can share a provider. Stop, the process table and the
+  // timeout must all follow the seat, not the provider name.
+  const freeWithin = async (name, seatName, ms) => {
+    const until = Date.now() + ms;
+    for (;;) {
+      const x = await room(name);
+      if (!x.room.busy.includes(seatName)) return Date.now();
+      if (Date.now() > until) return null;
+      await sleep(80);
+    }
+  };
+  for (const [label, seats, target, other] of [
+    ["two Claude seats named apart", [{ id: "alpha", provider: "claude" }, { id: "beta", provider: "claude" }], "alpha", "beta"],
+    ["a renamed Codex seat beside a renamed Claude seat", [{ id: "dex", provider: "codex" }, { id: "chan", provider: "claude" }], "dex", "chan"],
+  ]) {
+    const name = `p5stop${target}`;
+    await api("POST", "/api/rooms", { name, seats });
+    await cfg(name, { hopBudget: 0, agents: { [target]: { command: FAKE, lurk: false }, [other]: { command: FAKE, lurk: false } } });
+    await say(name, `@${target} SAY:P5TARGETSHOULDNOTRUN SLEEP:20000`);
+    await waitRoom(name, (x) => x.room.busy.includes(target), `${target} to start`);
+    await say(name, `@${other} SAY:P5OTHERRUNS SLEEP:3000`);
+    await sleep(1500); // both the sign-in check and the turn itself are under way
+    const asked = Date.now();
+    const stop = await api("POST", "/api/stop", { room: name, agent: target });
+    const freed = await freeWithin(name, target, 6000);
+    const d = await idle(name, 40000);
+    ok(`P5: ${label} — Stop on "${target}" ends that seat's process`,
+      stop.status === 200 && freed !== null && freed - asked < 6000 &&
+      !d.entries.some((e) => e.author === target && /P5TARGETSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify({ stop: stop.status, freedAfterMs: freed && freed - asked, authors: d.entries.map((e) => e.author) }));
+    ok(`P5: ${label} — the other seat is not stopped`,
+      d.entries.some((e) => e.author === other && e.text === "P5OTHERRUNS"),
+      JSON.stringify(d.entries.filter((e) => e.author === other || e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // The timeout follows the seat too: a deep-effort seat gets the longer
+    // allowance even when its id is not "claude".
+    const name = "p5timeout";
+    await api("POST", "/api/rooms", { name, seats: [{ id: "deep", provider: "claude" }, { id: "plain", provider: "claude" }] });
+    await cfg(name, { hopBudget: 0, timeoutMs: 10000, agents: {
+      deep: { command: FAKE, lurk: false, effort: "max" }, plain: { command: FAKE, lurk: false } } });
+    await say(name, "@deep SAY:P5DEEPFINISHED SLEEP:12500");
+    const d = await idle(name, 40000);
+    ok("P5: a renamed deep-effort seat gets its own (longer) timeout",
+      d.entries.some((e) => e.author === "deep" && e.text === "P5DEEPFINISHED") &&
+      !d.entries.some((e) => e.kind === "system" && /timed out/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    await say(name, "@plain SAY:P5PLAINSHOULDTIMEOUT SLEEP:12500");
+    const d2 = await idle(name, 40000);
+    ok("P5: …while a plain seat in the same room keeps the room's timeout, named after itself",
+      d2.entries.some((e) => e.kind === "system" && /\bplain timed out after 10s/.test(e.text || "")),
+      JSON.stringify(d2.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // P1 left this open: Stop during the sign-in check must end the check's
+    // own process, not wait for it to finish.
+    const w = writeAuthWrapper("p5-auth-stop", `process.env.FAKE_AUTH_DELAY_MS = "8000";\n`);
+    const name = "p5authstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false, command: w.file }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P5AUTHSTOPSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude's sign-in check to start");
+    await sleep(400);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const freed = await freeWithin(name, "claude", 4000);
+    const d = await idle(name, 30000);
+    ok("P5: Stop during the sign-in check ends the check's process at once",
+      freed !== null && freed - asked < 4000 && w.runs() === 0 &&
+      !d.entries.some((e) => e.author === "claude" && e.text === "P5AUTHSTOPSHOULDNOTRUN"),
+      JSON.stringify({ freedAfterMs: freed && freed - asked, runs: w.runs() }));
+  }
+
+  // ---- Hardening P6 stage 1: stop requested / exit confirmed / reap failed --
+  {
+    // A clean Stop says the exit was confirmed.
+    const name = "p6cleanstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6CLEANSHOULDNOTRUN SLEEP:20000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const d = await idle(name, 20000);
+    ok("P6: a clean Stop reports that the CLI exited and closed its output",
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — the CLI exited and closed its output/.test(e.text || "")) &&
+      !d.entries.some((e) => e.meta && e.meta.notice === "reap-failed"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // A grandchild keeps the CLI's pipes open after the CLI is killed. Parley
+    // must show "stopping…", give up after the deadline (4 s in tests) instead
+    // of waiting forever, refuse to start the seat while that holder lives,
+    // and notice when it finally goes.
+    const name = "p6orphan";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    const t0 = Date.now();
+    await say(name, "@claude ORPHAN:11000 SLEEP:30000 SAY:P6ORPHANSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(2000); // sign-in check done, the CLI and its orphan are running
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const during = (await room(name)).room;
+    const freed = await freeWithin(name, "claude", 9000);
+    const after = (await room(name)).room;
+    let d = await idle(name, 20000);
+    ok("P6: while the stop is unconfirmed the seat reads as stopping",
+      Array.isArray(during.stopping) && during.stopping.includes("claude"), JSON.stringify(during.stopping));
+    ok("P6: Parley stops waiting at the reap deadline instead of hanging",
+      freed !== null && freed - asked >= 3500 && freed - asked < 9000,
+      JSON.stringify({ freedAfterMs: freed && freed - asked }));
+    ok("P6: the transcript says the stop could not be confirmed",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && e.meta.seat === "claude" &&
+        /could not confirm the CLI exited and closed its output: the CLI exited, but something it started is still holding its output open/.test(e.text || "")) &&
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — Parley could not confirm the CLI exited and closed its output/.test(e.text || "")) &&
+      !d.entries.some((e) => e.author === "claude" && /P6ORPHANSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P6: the room summary lists the seat as unreaped", !!(after.unreaped && after.unreaped.claude), JSON.stringify(after.unreaped));
+    // While the holder lives, the seat does not start.
+    if (Date.now() - t0 < 9500) {
+      await say(name, "@claude SAY:P6BLOCKEDSHOULDNOTRUN");
+      d = await idle(name, 20000);
+      ok("P6: an unreaped seat refuses to start a new turn",
+        d.entries.some((e) => e.kind === "system" && /claude cannot start yet: its previous CLI/.test(e.text || "")) &&
+        !d.entries.some((e) => e.author === "claude" && e.text === "P6BLOCKEDSHOULDNOTRUN"),
+        JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    } else {
+      ok("P6: an unreaped seat refuses to start a new turn (skipped: the holder outlived the window)", true);
+    }
+    // The holder exits at ~11 s: Parley notices and frees the seat.
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the orphan to exit", 20000);
+    await say(name, "@claude SAY:P6AGAINRUNS");
+    d = await idle(name, 20000);
+    ok("P6: once the holder is gone the seat is confirmed and starts again",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-confirmed" && e.meta.seat === "claude") &&
+      d.entries.some((e) => e.author === "claude" && e.text === "P6AGAINRUNS"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // The timeout path goes through the same deadline.
+    const name = "p6timeout";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, timeoutMs: 10000, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude ORPHAN:17000 SLEEP:30000 SAY:P6TIMEOUTSHOULDNOTRUN");
+    const d = await idle(name, 30000);
+    ok("P6: a timed-out CLI whose output stays held is reported, not waited on",
+      d.entries.some((e) => e.kind === "system" && /claude timed out after 10s/.test(e.text || "")) &&
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /claude was timed out, but Parley could not confirm the CLI exited/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+
+  {
+    // r2: the deadline runs from the stop REQUEST, even when the kill command
+    // is slow (test hook: 7 s for this room), and the server keeps answering
+    // other seats meanwhile.
+    const name = "p6slowkill";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6SLOWKILLSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1500);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await say(name, "@codex SAY:P6OTHERSEATANSWERS SLEEP:300");
+    const pingStart = Date.now();
+    await room(name);
+    const pingMs = Date.now() - pingStart;
+    const freed = await freeWithin(name, "claude", 9000);
+    let d = await idle(name, 20000);
+    const otherAt = d.entries.find((e) => e.author === "codex" && e.text === "P6OTHERSEATANSWERS");
+    ok("P6 r2: the reap deadline counts from the stop request, not from a slow kill command",
+      freed !== null && freed - asked >= 3500 && freed - asked < 6500,
+      JSON.stringify({ freedAfterMs: freed && freed - asked }));
+    ok("P6 r2: the notice says the stop command had not finished",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-failed" && /\(the stop command had not finished\)/.test(e.text || "")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P6 r2: while the kill is pending the server answers and the other seat replies",
+      pingMs < 1500 && !!otherAt, JSON.stringify({ pingMs, other: !!otherAt }));
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the delayed kill to land", 15000);
+    d = (await room(name));
+    ok("P6 r2: once the delayed kill lands the CLI is confirmed exited",
+      d.entries.some((e) => e.meta && e.meta.notice === "reap-confirmed" && e.meta.seat === "claude"),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  }
+  {
+    // r2: an unconfirmed CLI launched in WORK blocks Work->Talk, and any
+    // unconfirmed CLI blocks moving or deleting the room.
+    const name = "p6worktalk";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    const t0 = Date.now();
+    await say(name, "@claude ORPHAN:13000 SLEEP:30000 SAY:P6WORKSHOULDNOTRUN");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1500);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await waitRoom(name, (x) => !!(x.room.unreaped && x.room.unreaped.claude), "the reap deadline", 10000);
+    const toTalk = await cfg(name, { mode: "talk" });
+    const ren = await api("POST", "/api/room/rename", { room: name, to: "p6worktalk2" });
+    const del = await api("POST", "/api/room/delete", { room: name });
+    const inWindow = Date.now() - t0 < 12000;
+    ok("P6 r2: Work->Talk is refused while a Work CLI is unconfirmed",
+      inWindow && toTalk.status === 409 && /still running with Work permissions/.test(toTalk.data && toTalk.data.error || ""),
+      JSON.stringify({ inWindow, status: toTalk.status, data: toTalk.data }));
+    ok("P6 r2: rename and delete are refused while a CLI is unconfirmed",
+      inWindow && ren.status === 409 && del.status === 409,
+      JSON.stringify({ inWindow, ren: ren.status, del: del.status }));
+    await waitRoom(name, (x) => !(x.room.unreaped && x.room.unreaped.claude), "the orphan to exit", 20000);
+    const later = await cfg(name, { mode: "talk" });
+    ok("P6 r2: once confirmed, Work->Talk goes through", later.status === 200, JSON.stringify(later.data));
+  }
+  {
+    // r2 (P5 handoff): Stop while the Codex --version probe runs -> no model call.
+    const w = writeAuthWrapper("p6-version-stop",
+      `process.env.FAKE_VERSION_DELAY_MS = "8000";\nprocess.env.FAKE_VERSION_STARTED_FILE = ${JSON.stringify(path.join(ROOT, "p6-version-started"))};\n`);
+    const name = "p6versionstop";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "talk", hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false, command: w.file } } });
+    await say(name, "@codex SAY:P6VERSIONSHOULDNOTRUN");
+    const started = path.join(ROOT, "p6-version-started");
+    const until = Date.now() + 10000;
+    while (!fs.existsSync(started) && Date.now() < until) await sleep(50);
+    const probeSeen = fs.existsSync(started);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "codex" });
+    const freed = await freeWithin(name, "codex", 5000);
+    const d = await idle(name, 20000);
+    ok("P6 r2: Stop during the codex --version probe ends it and launches no model call",
+      probeSeen && freed !== null && freed - asked < 5000 && w.runs() === 0 &&
+      // r3: the probe's own exit was confirmed, not merely given up on.
+      d.entries.some((e) => e.kind === "system" && /codex was stopped by you — the CLI exited and closed its output/.test(e.text || "")) &&
+      !d.entries.some((e) => e.meta && e.meta.notice === "reap-failed") &&
+      !(d.room.unreaped && d.room.unreaped.codex) &&
+      !d.entries.some((e) => e.author === "codex" && /P6VERSIONSHOULDNOTRUN/.test(e.text || "")),
+      JSON.stringify({ probeSeen, freedAfterMs: freed && freed - asked, runs: w.runs(),
+        system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
+  {
+    // r3: the CLI is killed and closes at once, but the stop command keeps
+    // running (test hook: 6 s for this room). The seat must not start a new
+    // CLI until the stop command itself has exited.
+    const name = "p6killorder";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6ORDERSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    const asked = Date.now();
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    const freed = await freeWithin(name, "claude", 3000);
+    const mid = (await room(name)).room;
+    await say(name, "@claude SAY:P6ORDERBLOCKEDSHOULDNOTRUN");
+    let d = await idle(name, 20000);
+    const blockedAt = Date.now();
+    ok("P6 r3: the CLI closing first releases the turn but not the seat",
+      freed !== null && freed - asked < 3000 && (mid.stopCommands || []).includes("claude") &&
+      d.entries.some((e) => e.kind === "system" && /claude was stopped by you — the CLI exited and closed its output/.test(e.text || "")),
+      JSON.stringify({ freedAfterMs: freed && freed - asked, stopCommands: mid.stopCommands }));
+    ok("P6 r3: a new CLI for that seat is refused while its stop command still runs",
+      blockedAt - asked < 6000 &&
+      d.entries.some((e) => e.kind === "system" && /claude cannot start yet: Parley's stop command for its previous CLI is still running/.test(e.text || "")) &&
+      !d.entries.some((e) => e.author === "claude" && e.text === "P6ORDERBLOCKEDSHOULDNOTRUN"),
+      JSON.stringify({ blockedAfterMs: blockedAt - asked, system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+    await waitRoom(name, (x) => !(x.room.stopCommands || []).includes("claude"), "the stop command to exit", 15000);
+    const doneAt = Date.now();
+    await say(name, "@claude SAY:P6ORDERRUNSAGAIN");
+    d = await idle(name, 20000);
+    ok("P6 r3: once the stop command has exited the seat starts again",
+      doneAt - asked >= 5500 && d.entries.some((e) => e.author === "claude" && e.text === "P6ORDERRUNSAGAIN"),
+      JSON.stringify({ doneAfterMs: doneAt - asked }));
+  }
+
+  {
+    // r4: settings saved while a turn waits for the previous stop command
+    // must be the settings it launches with. Work room, Claude on acceptEdits;
+    // the stop command lingers 2 s (test hook); during the wait the seat is
+    // narrowed to plan; the launch must carry plan, never acceptEdits.
+    const name = "p6cfgwait";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, permissionMode: "acceptEdits" }, codex: { lurk: false } } });
+    await say(name, "@claude SAY:P6CFGSHOULDNOTRUN SLEEP:30000");
+    await waitRoom(name, (x) => x.room.busy.includes("claude"), "claude to start");
+    await sleep(1200);
+    await api("POST", "/api/stop", { room: name, agent: "claude" });
+    await waitRoom(name, (x) => !x.room.busy.includes("claude"), "the stopped turn to end", 5000);
+    const before = (await room(name)).room;
+    await say(name, "@claude ARGJSON");
+    await sleep(400); // the new turn is now waiting for the stop command
+    const narrowed = await cfg(name, { mode: "work", hopBudget: 0, agents: { claude: { lurk: false, permissionMode: "plan" }, codex: { lurk: false } } });
+    const d = await idle(name, 20000);
+    const argv = d.entries.filter((e) => e.author === "claude" && /^ARGVJSON /.test(e.text || ""))
+      .map((e) => JSON.parse(e.text.slice(8))).pop() || [];
+    const mode = argv[argv.indexOf("--permission-mode") + 1];
+    ok("P6 r4: a turn waiting on a stop command launches with the settings saved during the wait",
+      (before.stopCommands || []).includes("claude") && narrowed.status === 200 && mode === "plan" && !argv.includes("acceptEdits"),
+      JSON.stringify({ stopCommands: before.stopCommands, cfg: narrowed.status, mode, argv,
+        system: d.entries.filter((e) => e.kind === "system").map((e) => e.text) }));
+  }
+
+  // ---- Hardening P7: Japanese text survives chunk boundaries ---------------
+  {
+    const JP = "日本語の返答です。文字化けしません🎌（全角記号・漢字・かな・ｶﾅ）";
+    const name = "p7utf8";
+    await api("POST", "/api/rooms", { name });
+    await useFakes(name);
+    await cfg(name, { hopBudget: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+    for (const seat of ["claude", "codex"]) {
+      await say(name, `@${seat} SPLITUTF8`);
+      const d = await idle(name, 30000);
+      ok(`P7: ${seat}'s stdout cut inside multi-byte characters arrives intact`,
+        d.entries.some((e) => e.author === seat && e.text === JP),
+        JSON.stringify(d.entries.filter((e) => e.author === seat || e.kind === "system").map((e) => e.text)));
+    }
+    await say(name, "@claude SPLITUTF8ERR");
+    const d = await idle(name, 30000);
+    ok("P7: stderr cut mid-character, ending in a split character with no newline, arrives intact",
+      d.entries.some((e) => e.kind === "system" && (e.text || "").includes("エラー：認証の確認に失敗しました（日本語）終")),
+      JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+    ok("P7: no replacement characters anywhere in the room's log",
+      !fs.readFileSync(path.join(ROOT, name, "events.jsonl"), "utf8").includes("�"));
+  }
+
+  // An explicit API-billing room passes keys through and skips the check.
+  const apiWrap = writeAuthWrapper("billing-api-room", `process.env.FAKE_CLAUDE_AUTH_METHOD = "api_key";\n`);
+  await api("POST", "/api/rooms", { name: "billingapi" });
+  await useFakes("billingapi");
+  await cfg("billingapi", { mode: "talk", billing: "api", hopBudget: 0,
+    agents: { claude: { lurk: false, command: apiWrap.file }, codex: { lurk: false } } });
+  await say("billingapi", "@claude ENVKEYS");
+  d = await idle("billingapi");
+  ok("P1: a room set to billing \"api\" runs with the keys and without the subscription gate",
+    apiWrap.runs() === 1 && /ANTHROPIC_API_KEY/.test(lastAgent(d, "claude").text || ""), lastAgent(d, "claude").text);
+
+  // Hardening P3 follow-up: Talk never resumes Codex, so a pair review must
+  // carry on through Parley's own record. The reviewer below remembers
+  // nothing between calls: it asks for a fix unless the fix is in what it is
+  // given, and approves only if its own earlier finding AND the worker's fix
+  // both reach this fresh session. Every review must be a fresh read-only exec.
+  const contLog = path.join(ROOT, "pair-continuity-reviews.jsonl");
+  const contReviewer = path.join(ROOT, "pair-continuity-reviewer.mjs");
+  const FINDING = "R001: the parser drops the last line of the input. Please fix it.";
+  fs.writeFileSync(contReviewer, [
+    "#!/usr/bin/env node",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1
+    "if (process.argv[2] === 'auth' && process.argv[3] === 'status') { console.log(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' })); process.exit(0); }", // P1
+    "import fs from 'node:fs';",
+    "import crypto from 'node:crypto';",
+    // An unverified version: Talk resume stays off, exactly as in production.
+    "if (process.argv[2] === '--version' && process.argv.length === 3) { console.log('codex-cli 0.0.1-unverified'); process.exit(0); }",
+    "if (process.argv.slice(2).filter((a, i, all) => a !== '-c' && all[i - 1] !== '-c').join(' ') === 'login status') { console.error('Logged in using ChatGPT'); process.exit(0); }", // P1 sign-in check
+    `const LOG = ${JSON.stringify(contLog)};`,
+    `const FINDING = ${JSON.stringify(FINDING)};`,
+    "const argv = process.argv.slice(2);",
+    "const lastFile = argv[argv.indexOf('--output-last-message') + 1];",
+    "let raw = '';",
+    "process.stdin.setEncoding('utf8');",
+    "process.stdin.on('data', (c) => { raw += c; });",
+    "process.stdin.on('end', () => {",
+    "  const review = raw.includes('you are the reviewer');",
+    "  const fixed = raw.includes('Fixed as requested');",
+    "  const remembers = raw.includes(FINDING);",
+    "  const reply = !review ? '[pass]' : !fixed ? FINDING : remembers ? '[approve]'",
+    "    : 'I cannot see my earlier finding or what was fixed, so I cannot approve. NOCONTEXT';",
+    "  fs.appendFileSync(LOG, JSON.stringify({ argv, review, fixed, remembers, reply }) + '\\n');",
+    "  if (lastFile) fs.writeFileSync(lastFile, reply, 'utf8');",
+    "  const out = (v) => process.stdout.write(JSON.stringify(v) + '\\n');",
+    "  out({ type: 'thread.started', thread_id: 'fake-continuity-' + crypto.randomUUID() });",
+    "  out({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: reply } });",
+    "  out({ type: 'turn.completed', usage: { input_tokens: 3, output_tokens: 2 } });",
+    "});",
+    "",
+  ].join("\n"));
+  await api("POST", "/api/rooms", { name: "paircontinuity" });
+  await useFakes("paircontinuity");
+  await cfg("paircontinuity", { mode: "talk", agents: { claude: { lurk: false }, codex: { lurk: false, command: contReviewer } } });
+  await say("paircontinuity", "/pair start @claude SAY:PARSERV1");
+  d = await idle("paircontinuity", 90000);
+  const contCalls = fs.existsSync(contLog)
+    ? fs.readFileSync(contLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const contReviews = contCalls.filter((c) => c.review);
+  ok("Talk pair: the first review asks for a fix (REVISE)",
+    contReviews.length >= 1 && contReviews[0].reply === FINDING, JSON.stringify(contReviews.map((c) => c.reply)));
+  ok("Talk pair: the worker then runs a fix round",
+    d.entries.some((e) => e.meta && e.meta.pair === "fix"));
+  ok("Talk pair: the fresh re-review session receives both its earlier finding and the fix",
+    contReviews.length === 2 && contReviews[1].fixed && contReviews[1].remembers,
+    JSON.stringify(contReviews.map(({ fixed, remembers, reply }) => ({ fixed, remembers, reply }))));
+  ok("Talk pair: …and approves (PASS)",
+    d.entries.some((e) => e.kind === "system" && /✅ codex approved/.test(e.text || "")),
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  ok("Talk pair: every Codex call was a fresh read-only exec, never resumed",
+    contCalls.length >= 2 && contCalls.every((c) => freshReadOnly(c.argv)),
+    JSON.stringify(contCalls.map((c) => c.argv.slice(0, 8))));
+  await say("paircontinuity", "/pair end");
+  await idle("paircontinuity");
+
+  // A legacy `--last` sentinel in a Talk room is not resumed either.
+  const codexLegacy = path.join(ROOT, "codexlastlegacy");
+  fs.mkdirSync(path.join(codexLegacy, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(codexLegacy, "room.json"), JSON.stringify({
+    defaultAgent: "codex", mode: "talk", maxHops: 0, pairRounds: 0,
+    projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false },
+      codex: { command: FAKE, model: null, effort: null, sandbox: "read-only", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(codexLegacy, "events.jsonl"), "");
+  fs.writeFileSync(path.join(codexLegacy, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: "--last", cursor: 0 } },
+    lastAddressed: "codex", pair: null,
+  }, null, 2));
+  await room("codexlastlegacy");
+  await say("codexlastlegacy", "@codex ARGJSON");
+  d = await idle("codexlastlegacy");
+  const legacyLastArgv = argvFrom(lastAgent(d, "codex"));
+  ok("P3: a legacy --last in Talk is not resumed", freshReadOnly(legacyLastArgv) &&
+    !legacyLastArgv.includes("--last"), JSON.stringify(legacyLastArgv));
+  ok("P3: …and the room is told Codex starts a new conversation",
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.notice === "codex-last-dropped"));
+
+  // A conflicting legacy Talk room never starts Codex: not for the health
+  // check and not for a turn.
+  const CODEX_TRIP_LOG = path.join(ROOT, "tripwire-codex.log");
+  const CODEX_TRIP = path.join(ROOT, "tripwire-codex.mjs");
+  fs.writeFileSync(CODEX_TRIP, `import fs from "node:fs";\n` +
+    `fs.appendFileSync(${JSON.stringify(CODEX_TRIP_LOG)}, JSON.stringify(process.argv.slice(2)) + "\\n");\n` +
+    `process.exit(1);\n`);
+  const codexTripLaunches = () => {
+    try { return fs.readFileSync(CODEX_TRIP_LOG, "utf8").split("\n").filter(Boolean).length; } catch { return 0; }
+  };
+  const codexConflictRoom = path.join(ROOT, "codexconflict");
+  fs.mkdirSync(path.join(codexConflictRoom, "workspace"), { recursive: true });
+  fs.writeFileSync(path.join(codexConflictRoom, "room.json"), JSON.stringify({
+    defaultAgent: "codex", mode: "talk", maxHops: 0, pairRounds: 0,
+    projectDir: null, roomNote: null, timeoutMs: 900000,
+    agents: {
+      claude: { command: FAKE, model: null, effort: null, extraArgs: [], lurk: false },
+      codex: { command: CODEX_TRIP, model: null, effort: null, sandbox: "workspace-write", extraArgs: [], lurk: false },
+    },
+  }, null, 2));
+  fs.writeFileSync(path.join(codexConflictRoom, "events.jsonl"), "");
+  fs.writeFileSync(path.join(codexConflictRoom, "state.json"), JSON.stringify({
+    agents: { claude: { sessionRef: null, cursor: 0 }, codex: { sessionRef: null, cursor: 0 } },
+    lastAddressed: "codex", pair: null,
+  }, null, 2));
+  const codexDoctor = await api("GET", "/api/doctor?room=codexconflict");
+  ok("P3: the health check reports a Codex Talk conflict without starting Codex",
+    codexDoctor.data.seats && codexDoctor.data.seats.codex && codexDoctor.data.seats.codex.ok === false &&
+    codexDoctor.data.seats.codex.stage === "config" && codexTripLaunches() === 0,
+    JSON.stringify({ codex: codexDoctor.data.seats && codexDoctor.data.seats.codex, launches: codexTripLaunches() }));
+  await say("codexconflict", "@codex SAY:SHOULDNOTRUN");
+  d = await idle("codexconflict");
+  ok("P3: a legacy Talk room with a writable Codex seat does not launch Codex",
+    codexTripLaunches() === 0 && !d.entries.some((e) => e.kind === "agent" && e.author === "codex") &&
+    d.entries.some((e) => e.kind === "system" && e.meta && e.meta.error && /not allowed in a Talk room/.test(e.text || "")),
+    JSON.stringify(d.entries.map((e) => [e.kind, e.author, e.text])));
+
+  // Work→Talk waits for a running Work Codex process, as it does for Claude.
+  await api("POST", "/api/rooms", { name: "codexliveflip" });
+  await useFakes("codexliveflip");
+  await cfg("codexliveflip", { mode: "work", maxHops: 0, agents: { claude: { lurk: false }, codex: { lurk: false } } });
+  await say("codexliveflip", "@codex SLEEP:4000 SAY:LIVEWORK");
+  await waitRoom("codexliveflip", (x) => x.room.busy.includes("codex"), "codex to start in Work");
+  const codexLive = await cfg("codexliveflip", { mode: "talk" });
+  ok("P3: Work→Talk is refused with 409 while a Work Codex process runs",
+    codexLive.status === 409 && (await room("codexliveflip")).room.cfg.mode === "work", JSON.stringify(codexLive.data));
+  await idle("codexliveflip", 40000);
+  ok("P3: …and accepted once it has finished", (await cfg("codexliveflip", { mode: "talk" })).status === 200);
 
   await api("POST", "/api/rooms", { name: "splitpair" });
   await useFakes("splitpair");
@@ -6161,9 +7323,11 @@ async function main() {
   // Talk at acceptance, so the entry carries no durable `meta.discussion` and
   // the boundary has to be *acquired* after the flip to Work — the one case
   // where narrowing lastUser.target could lose it.
+  // Hardening P2: Talk no longer accepts a Full-access seat, so the seat is
+  // given Full access together with the flip to Work below.
   await cfg("sleepdeliverboth", {
     mode: "talk", maxHops: 0,
-    agents: { claude: { lurk: false, permissionMode: "bypassPermissions" }, codex: { lurk: false } },
+    agents: { claude: { lurk: false }, codex: { lurk: false } },
   });
   await api("POST", "/api/seat/sleep", { room: "sleepdeliverboth", agent: "claude" });
   await say("sleepdeliverboth", "@both FAILONCESEAT:claude ARGJSON");
@@ -6175,7 +7339,7 @@ async function main() {
   ok("the held @both carried no boundary when it was accepted in a talk room",
     !(d.entries.find((e) => e.kind === "user").meta || {}).discussion,
     JSON.stringify(d.entries.find((e) => e.kind === "user").meta));
-  await cfg("sleepdeliverboth", { mode: "work" }); // …and now it must acquire one
+  await cfg("sleepdeliverboth", { mode: "work", agents: { claude: { permissionMode: "bypassPermissions" } } }); // …and now it must acquire one
   const bothDeliverMark = (await room("sleepdeliverboth")).entries.length;
   await api("POST", "/api/seat/sleep",
     { room: "sleepdeliverboth", agent: "claude", asleep: false, deliver: true });
@@ -6663,8 +7827,11 @@ async function main() {
   // discarded, so the next turn re-briefs under the new setting.
   await api("POST", "/api/rooms", { name: "configrace" });
   await useFakes("configrace");
-  await say("configrace", "@codex SLEEP:1500 ARGJSON");
+  await cfg("configrace", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
+  const raceChecks = signInChecks();
+  await say("configrace", "@codex SLEEP:3000 ARGJSON");
   await waitRoom("configrace", (x) => x.room.busy.includes("codex"), "codex to become busy");
+  await afterSignInCheck(raceChecks); // P1: change settings while the process itself runs
   const busySandbox = await cfg("configrace", {
     agents: { codex: { sandbox: "danger-full-access" } },
   });
@@ -6699,6 +7866,7 @@ async function main() {
   // Only the seats a change actually restarts are fenced.
   await api("POST", "/api/rooms", { name: "epochscope" });
   await useFakes("epochscope");
+  await cfg("epochscope", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
   await say("epochscope", "@claude SAY:LINKED");
   await idle("epochscope");
   await say("epochscope", "@codex SLEEP:1500 SAY:BUSYSEAT");
@@ -6714,17 +7882,27 @@ async function main() {
   // and must be kept — fencing the whole turn would throw it away every time.
   await api("POST", "/api/rooms", { name: "epochretry" });
   await useFakes("epochretry");
+  await cfg("epochretry", { mode: "work" }); // P3: Talk refuses a writable Codex sandbox
   await say("epochretry", "@codex SAY:SEEDED");
   d = await idle("epochretry");
   ok("the retry room has a session to lose", d.room.agents.codex.linked === true);
-  await say("epochretry", "@codex MISSINGSESSION RESUMEDELAY:1500 ARGJSON");
+  const epochAuthBefore = fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0;
+  await say("epochretry", "@codex MISSINGSESSION RESUMEDELAY:2500 ARGJSON");
   await waitRoom("epochretry", (x) => x.room.busy.includes("codex"), "the resume attempt to start");
-  await cfg("epochretry", { agents: { codex: { sandbox: "workspace-write" } } });
+  // Hardening P1: each turn first checks the sign-in; change the settings
+  // only once that check is done and the resume process itself is running.
+  for (let i = 0; i < 100; i++) {
+    const n = fs.existsSync(AUTH_LOG) ? fs.readFileSync(AUTH_LOG, "utf8").split("\n").filter(Boolean).length : 0;
+    if (n > epochAuthBefore) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  await new Promise((r) => setTimeout(r, 800));
+  await cfg("epochretry", { agents: { codex: { sandbox: "danger-full-access" } } });
   d = await idle("epochretry", 20000);
   const retryArgv = argvFrom(lastAgent(d, "codex"));
   ok("the relaunched retry actually runs under the newly saved settings",
-    hasArg(retryArgv, "--sandbox", "workspace-write") &&
-    !hasArg(retryArgv, "--sandbox", "read-only"), JSON.stringify(retryArgv));
+    hasArg(retryArgv, "--sandbox", "danger-full-access") &&
+    !hasArg(retryArgv, "--sandbox", "workspace-write"), JSON.stringify(retryArgv));
   ok("a resume retry that starts after the change keeps the session it creates",
     d.room.agents.codex.linked === true, JSON.stringify(d.room.agents.codex));
 
@@ -7478,7 +8656,7 @@ async function main() {
     agents: {
       claude: { sessionRef: null, cursor: 0 },
       codex: {
-        sessionRef: "fake-thread-stale", cursor: 0,
+        sessionRef: "fake-thread-stale", cursor: 0, sessionOrigin: "talk-ro", // P3: a Talk-made session
         // Simulate the broken development build that falsely stamped v3 but
         // had neither a content fingerprint nor a session-bound delivery key.
         briefingVersion: 3, promptSessionRef: "fake-thread-stale",
@@ -7535,8 +8713,14 @@ async function main() {
       agents: { claude: { command: FAKE, lurk: false }, codex: { command: FAKE, lurk: false } },
       ...roomConfig,
     }, null, 2));
+    // Hardening P3: a seeded Codex session stands for one made by a read-only
+    // Talk turn (the only kind Talk resumes), unless the test says otherwise.
+    const mode = roomConfig.mode || "talk";
+    const codex = agents.codex && agents.codex.sessionRef && agents.codex.sessionRef !== "--last" &&
+      mode !== "work" && !("sessionOrigin" in agents.codex)
+      ? { ...agents.codex, sessionOrigin: "talk-ro" } : agents.codex;
     fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({
-      agents, lastAddressed: "codex",
+      agents: { ...agents, ...(codex ? { codex } : {}) }, lastAddressed: "codex",
     }, null, 2));
     return dir;
   };
@@ -7588,35 +8772,40 @@ async function main() {
     surpriseState.agents.codex.promptSessionRef === surpriseState.agents.codex.sessionRef,
     JSON.stringify(surpriseState.agents.codex));
 
-  // `--last` is a lookup instruction, not a session identity. Successful turns
-  // that report no concrete id must re-send idempotent current-state text until
-  // a later turn graduates to a real thread id.
-  seedPromptRoom("promptsentinel", {}, {
+  // Hardening P4: `--last` is a lookup instruction, not a session identity,
+  // and Parley no longer falls back to it. A stored `--last` (older build) is
+  // dropped with a notice; a turn that reports no concrete id keeps no session,
+  // so every such turn starts fresh and is fully briefed; a later turn with a
+  // real thread id is kept and stamped as before. (Upstream re-sent update
+  // text to the `--last` session instead.)
+  seedPromptRoom("promptsentinel", { mode: "work" }, {
     claude: { sessionRef: null, cursor: 0 },
     codex: { sessionRef: "--last", cursor: 0 },
   });
-  const sentinelPrompts = [];
+  const sentinelBriefings = [];
   for (let i = 0; i < 2; i++) {
     await say("promptsentinel", "@codex NOTHREAD SAWWHAT");
     d = await idle("promptsentinel", 30000);
-    sentinelPrompts.push(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).prompt);
+    sentinelBriefings.push(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing || "");
   }
   let sentinelState = readState("promptsentinel");
-  ok("an unpinned --last session re-receives contract and note state every turn",
-    sentinelPrompts.every((p) => p.startsWith("[Update to your standing instructions") &&
-      p.includes("no room note is active")) &&
-    sentinelState.agents.codex.sessionRef === "--last" &&
-    sentinelState.agents.codex.promptSessionRef === undefined &&
-    sentinelState.agents.codex.briefingVersion === undefined &&
-    sentinelState.agents.codex.briefingFingerprint === undefined &&
-    sentinelState.agents.codex.roomNoteRevision === undefined,
+  ok("P4: a stored --last is dropped with a notice instead of resumed",
+    d.entries.filter((e) => e.meta && e.meta.notice === "codex-last-dropped").length === 1,
+    JSON.stringify(d.entries.filter((e) => e.kind === "system").map((e) => e.text)));
+  ok("P4: a turn without a thread id keeps no session (no --last fallback)",
+    sentinelState.agents.codex.sessionRef === null &&
+    sentinelState.agents.codex.promptSessionRef === undefined,
     JSON.stringify(sentinelState.agents.codex));
+  ok("P4: so each such turn starts fresh and is fully briefed",
+    sentinelBriefings.length === 2 && sentinelBriefings.every((b) => b.length > 0),
+    JSON.stringify(sentinelBriefings.map((b) => b.slice(0, 60))));
+  ok("P4: the room is told once that Codex reported no conversation id",
+    d.entries.filter((e) => e.kind === "system" && /did not report a conversation id/.test(e.text || "")).length === 1);
   await say("promptsentinel", "@codex SAWWHAT");
   d = await idle("promptsentinel", 30000);
   const graduatedPrompt = JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).prompt;
   sentinelState = readState("promptsentinel");
   ok("a later concrete thread id graduates to durable prompt stamping",
-    graduatedPrompt.startsWith("[Update to your standing instructions") &&
     /^fake-thread-/.test(sentinelState.agents.codex.sessionRef || "") &&
     sentinelState.agents.codex.promptSessionRef === sentinelState.agents.codex.sessionRef &&
     sentinelState.agents.codex.briefingVersion === currentPromptVersion &&
@@ -7684,7 +8873,8 @@ async function main() {
     JSON.stringify(noteState.agents.codex));
 
   const beforeNoteResetRef = noteState.agents.codex.sessionRef;
-  await cfg("promptnote", { agents: { codex: { sandbox: "workspace-write" } } });
+  await cfg("promptnote", { mode: "work" }); // P3: restart Codex's session without a writable Talk sandbox
+  await cfg("promptnote", { mode: "talk" });
   await say("promptnote", "@codex SAWWHAT");
   d = await idle("promptnote", 30000);
   const noteFreshSaw = JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length));
@@ -7915,10 +9105,18 @@ async function main() {
   ok("pair off removes the pair block from recovery entirely",
     !recBlock3.includes("Pair mode is on"), recBlock3.slice(0, 400));
 
+  // Hardening P3: Talk refuses a writable Codex sandbox, which these tests
+  // used only to restart Codex's session. A Talk→Work→Talk round trip
+  // restarts it the same way (resetOnRoomModeChange) and stays in Talk.
+  const restartCodexInTalk = async (name, extra = {}) => {
+    await cfg(name, { mode: "work" });
+    await cfg(name, { mode: "talk", ...extra });
+  };
+
   // A [pass] pause must never be re-presented as a pending user decision. An
   // aside keeps the pause as the latest pair event — a new pair turn would
   // (deliberately) supersede it.
-  await cfg("reviewpass", { agents: { codex: { sandbox: "workspace-write" } } }); // restart the reviewer's session
+  await restartCodexInTalk("reviewpass"); // restart the reviewer's session
   await say("reviewpass", "@codex SAWWHAT");
   d = await idle("reviewpass", 40000);
   const passBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
@@ -7928,7 +9126,7 @@ async function main() {
 
   // A settings change can alter the full pair snapshot without appending a
   // /pair marker. The old pending decision must not survive a changed round cap.
-  await cfg("needsuser", { pairRounds: 2, agents: { codex: { sandbox: "workspace-write" } } });
+  await restartCodexInTalk("needsuser", { pairRounds: 2 });
   await say("needsuser", "@codex SAWWHAT");
   d = await idle("needsuser", 30000);
   const roundChangedBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
@@ -7938,7 +9136,7 @@ async function main() {
 
   // Supersession is an event, not just a comparison against today's values.
   // Returning to the original cap must not make the old question current again.
-  await cfg("needsuser", { pairRounds: 0, agents: { codex: { sandbox: "read-only" } } });
+  await restartCodexInTalk("needsuser", { pairRounds: 0 }); // P3: restart without a writable Talk sandbox
   await say("needsuser", "@codex SAWWHAT");
   d = await idle("needsuser", 30000);
   const roundRevertedBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);
@@ -7977,7 +9175,7 @@ async function main() {
     JSON.stringify({ root: staleRestartRoot && staleRestartRoot.n,
       restart: sameRoleRestartMarker && sameRoleRestartMarker.n,
       pause: staleRestartPause && staleRestartPause.n }));
-  await cfg("pairstalerestart", { agents: { codex: { sandbox: "workspace-write" } } });
+  await restartCodexInTalk("pairstalerestart");
   await say("pairstalerestart", "@codex SAWWHAT");
   d = await idle("pairstalerestart", 30000);
   const staleRestartBlock = afterHistory(JSON.parse(lastAgent(d, "codex").text.slice("SAWJSON ".length)).briefing);

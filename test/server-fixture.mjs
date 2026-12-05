@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fake = path.join(here, "fake-cli.mjs");
@@ -22,9 +22,12 @@ export async function isolatedServer({ env: overrides = {} } = {}) {
     CODEX_HOME: path.join(home, ".codex"), CLAUDE_CONFIG_DIR: path.join(home, ".claude"),
     PATH: [path.dirname(process.execPath), ...(process.platform === "win32"
       ? [path.join(process.env.SystemRoot || "C:\\Windows", "System32")] : ["/usr/bin", "/bin"])].join(path.delimiter),
-    FAKE_DELAY_MS: "100", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500", ...overrides,
+    FAKE_DELAY_MS: "100", PARLEY_PAIR_SAFETY: "4", PARLEY_HOP_SAFETY: "4", PARLEY_SEAT_WAIT_MS: "2500",
+    ...overrides,
   });
-  const proc = spawn(process.execPath, [path.join(here, "..", "parley.mjs"), "--no-open", "--port", "0", "--root", rooms], {
+  // Hardening P3: start Parley with the test-only hooks preloaded.
+  const hooks = pathToFileURL(path.join(here, "test-hooks.mjs")).href;
+  const proc = spawn(process.execPath, ["--import", hooks, path.join(here, "..", "parley.mjs"), "--no-open", "--port", "0", "--root", rooms], {
     cwd: root, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true,
   });
   let log = "";
